@@ -1,4 +1,4 @@
-// Portable launcher for an unmodified BookOrbit build (unofficial packaging).
+// Portable launcher for the Windows BookOrbit build (unofficial packaging).
 // Starts the bundled PostgreSQL, applies database migrations, runs the server and
 // shuts everything down again. Node built-ins only - no dependencies.
 import { spawn, spawnSync } from 'node:child_process';
@@ -24,6 +24,7 @@ const DIR = {
   appData: path.join(ROOT, 'data', 'app'),
   logs: path.join(ROOT, 'data', 'logs'),
   tmp: path.join(ROOT, 'data', 'tmp'),
+  drives: path.join(ROOT, 'data', 'drives'),
   backups: path.join(ROOT, 'data', 'backups'),
   books: path.join(ROOT, 'books'),
 };
@@ -57,6 +58,7 @@ const MESSAGES = {
   ru: {
     title: (v) => `BookOrbit ${v} — портативная сборка для Windows (неофициальная)`,
     folder: (p) => `Папка программы: ${p}`,
+    libraryFolderFailed: (p) => `Не удалось подготовить папку со ссылками на диски:\n  ${p}`,
     help: [
       'Использование: Start-BookOrbit.cmd [параметры]',
       '',
@@ -125,6 +127,7 @@ const MESSAGES = {
   en: {
     title: (v) => `BookOrbit ${v} - portable build for Windows (unofficial)`,
     folder: (p) => `Application folder: ${p}`,
+    libraryFolderFailed: (p) => `Could not prepare the drive links folder:\n  ${p}`,
     help: [
       'Usage: Start-BookOrbit.cmd [options]',
       '',
@@ -609,10 +612,13 @@ function configTemplate({ port, jwtSecret, setupToken, dbPassword }) {
     '# Public address of BookOrbit; defaults to http://localhost:PORT.',
     '#APP_URL=http://192.168.1.10:3000',
     '',
-    '# Папка, внутри которой можно выбирать папки с книгами. По умолчанию - весь диск,',
-    '# на котором лежит программа (например D:\\). Книги на другом диске: укажите его здесь.',
-    '# Folder that limits where library folders can be picked; defaults to the drive of this app.',
-    '#LIBRARY_BROWSE_ROOT=E:\\',
+    '# Папка, внутри которой разрешено выбирать папки библиотек. По умолчанию не задана:',
+    '# при запуске программа создаёт служебные ссылки на все локальные диски (data\\drives),',
+    '# поэтому книги можно добавлять с любого диска. Укажите путь здесь, если нужно',
+    '# ограничить выбор одной папкой.',
+    '# Limits where library folders can be picked. When unset, all local drives are linked',
+    '# automatically so books can be added from any drive.',
+    '#LIBRARY_BROWSE_ROOT=E:\\Books',
     '',
     '# Открывать браузер при запуске: 1 - да, 0 - нет. / Open the browser on start.',
     'OPEN_BROWSER=1',
@@ -632,6 +638,126 @@ function configTemplate({ port, jwtSecret, setupToken, dbPassword }) {
     `POSTGRES_PASSWORD=${dbPassword}`,
     '',
   ].join('\r\n');
+}
+
+
+// --------------------------------------------------------------------------------------------
+// Library folder and drive links
+// --------------------------------------------------------------------------------------------
+
+/**
+ * Default folder the folder picker starts in. On Windows it sits inside `data\\drives`, where
+ * junctions to `Books` and every local drive are placed while BookOrbit runs; elsewhere `/`
+ * already reaches every mounted filesystem.
+ */
+export function defaultBrowseRoot(root, platform = process.platform) {
+  const resolved = path.resolve(root);
+  if (platform === 'win32') return path.join(resolved, 'data', 'drives');
+  return path.parse(resolved).root;
+}
+
+/** Letters of the ready local drives (C, D, ...), upper-cased and sorted. Windows only. */
+export function localDriveLetters() {
+  if (!IS_WIN) return [];
+  const letters = [];
+  try {
+    const result = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        "[System.IO.DriveInfo]::GetDrives() | Where-Object { ($_.DriveType -in 'Fixed','Removable','Ram') -and $_.IsReady } | ForEach-Object { $_.Name.Substring(0, 2) }",
+      ],
+      { encoding: 'utf8', windowsHide: true, timeout: 30000 },
+    );
+    for (const match of (result.stdout || '').matchAll(/^([A-Za-z]):$/gm)) letters.push(match[1].toUpperCase());
+  } catch {
+    // powershell unavailable: fall through to probing the letters
+  }
+  if (letters.length > 0) return [...new Set(letters)].sort();
+  for (let code = 65; code <= 90; code++) {
+    const letter = String.fromCharCode(code);
+    try {
+      if (fs.statSync(`${letter}:\\`).isDirectory()) letters.push(letter);
+    } catch {
+      // no such drive
+    }
+  }
+  return [...new Set(letters)].sort();
+}
+
+/**
+ * Links every local drive (C, D, ...) and the optional portable `books` folder into `root` as
+ * directory junctions, so the folder picker can reach folders on any disk while starting in one
+ * place. Existing links in `root` are refreshed; real folders are left untouched.
+ */
+export function createDriveLinks({ root, booksDir = null, drives = null, log = () => {} }) {
+  fs.mkdirSync(root, { recursive: true });
+  // Refresh links left behind by an interrupted run, without ever touching real folders.
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) removeLink(path.join(root, entry.name));
+  }
+
+  const targets = [];
+  if (booksDir) {
+    try {
+      fs.mkdirSync(booksDir, { recursive: true });
+    } catch {
+      // optional convenience folder
+    }
+    if (fs.existsSync(booksDir)) targets.push({ name: 'Books', target: path.resolve(booksDir) });
+  }
+  const driveEntries = drives ?? localDriveLetters().map((letter) => ({ name: letter, target: `${letter}:\\` }));
+  targets.push(...driveEntries);
+
+  const created = [];
+  const skipped = [];
+  for (const { name, target } of targets) {
+    const link = path.join(root, name);
+    let existing = null;
+    try {
+      existing = fs.lstatSync(link);
+    } catch {
+      // nothing there
+    }
+    if (existing) {
+      skipped.push(`${name}: a real folder or file with that name exists`);
+      continue;
+    }
+    try {
+      fs.symlinkSync(target, link, IS_WIN ? 'junction' : 'dir');
+      created.push(name);
+    } catch (error) {
+      skipped.push(`${name}: ${error?.message ?? error}`);
+    }
+  }
+  const summary = [];
+  if (created.length > 0) summary.push(`created ${created.join(', ')}`);
+  summary.push(...skipped);
+  if (summary.length > 0) log(`drive links in ${root}: ${summary.join('; ')}`);
+  return { created, skipped };
+}
+
+/**
+ * Removes the runtime drive links from `root` and removes `root` itself when empty, so the stopped
+ * portable folder never holds junctions to whole disks (copying `data` in Explorer is safe).
+ */
+export function removeDriveLinks(root) {
+  let entries;
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) removeLink(path.join(root, entry.name));
+  }
+  try {
+    fs.rmdirSync(root);
+  } catch {
+    // non-link files placed there by the user stay untouched
+  }
 }
 
 async function loadConfig() {
@@ -671,6 +797,7 @@ async function loadConfig() {
   if (pgPort !== null && (!Number.isInteger(pgPort) || pgPort < 1 || pgPort > 65535)) {
     throw new LauncherError(`POSTGRES_PORT in ${FILE.config} is not a valid port: ${pgPortRaw}`);
   }
+  const configuredBrowseRoot = (values.get('LIBRARY_BROWSE_ROOT') || '').trim();
   return {
     created,
     values,
@@ -678,7 +805,8 @@ async function loadConfig() {
     host,
     pgPort,
     appUrl: (values.get('APP_URL') || `http://localhost:${port}`).replace(/\/+$/, ''),
-    browseRoot: (values.get('LIBRARY_BROWSE_ROOT') || '').trim() || path.parse(ROOT).root,
+    browseRoot: configuredBrowseRoot || defaultBrowseRoot(ROOT),
+    managedBrowseRoot: IS_WIN && !configuredBrowseRoot,
     openBrowser: !/^(0|false|no|off)$/i.test(values.get('OPEN_BROWSER') || '1'),
     dbPassword: values.get('POSTGRES_PASSWORD'),
     setupToken: values.get('SETUP_BOOTSTRAP_TOKEN'),
@@ -1061,6 +1189,7 @@ async function cleanUpAfterDeadLauncher(config, lock) {
   if (!unchanged() || lockOwnerAlive(readLock())) return;
   if (lock?.serverPid && isPidAlive(lock.serverPid) && processImageName(lock.serverPid)?.startsWith('node')) killQuietly(lock.serverPid);
   await stopPostgres(config);
+  if (config.managedBrowseRoot) removeDriveLinks(config.browseRoot);
   if (unchanged()) removeLock();
 }
 
@@ -1244,6 +1373,14 @@ async function startMain(options) {
   fs.rmSync(FILE.stopRequest, { force: true });
   emptyTempFolder();
   rotateLog(FILE.launcherLog, 5 * 1024 * 1024);
+  if (config.managedBrowseRoot) {
+    try {
+      createDriveLinks({ root: config.browseRoot, booksDir: DIR.books, log: logLine });
+    } catch (error) {
+      removeLock();
+      throw new LauncherError(t('libraryFolderFailed', config.browseRoot), { detail: String(error?.message ?? error) });
+    }
+  }
 
   const state = { stopping: false, server: null, serverExited: false, serverLog: null, pgStarted: false, exitCode: 0 };
   let resolveStop;
@@ -1283,6 +1420,7 @@ async function startMain(options) {
     }
     state.serverLog?.close();
     if (state.pgStarted) await stopPostgres(config);
+    if (config.managedBrowseRoot) removeDriveLinks(config.browseRoot);
     removeLock();
     say(t('stopped'));
   };
@@ -1411,6 +1549,7 @@ async function startMain(options) {
       if (state.server && !state.serverExited) state.server.kill();
       if (state.pgStarted || clusterExists()) await stopPostgres(config);
     } finally {
+      if (config.managedBrowseRoot) removeDriveLinks(config.browseRoot);
       removeLock();
     }
     throw error;

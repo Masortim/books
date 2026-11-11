@@ -43,7 +43,9 @@ const RUSSIAN_TITLES = {
   'administrator setup requires the setup token': 'Учётную запись администратора нельзя создать без кода установки',
   'reported version matches the build': 'Версия в программе совпадает с версией сборки',
   'folder picker can browse to the book folder': 'В выборе папки видны диск и папка с книгами',
+  'folder picker lists every local drive and browses another drive': 'В выборе папки видны все диски компьютера, открывается другой диск',
   'library is created over a folder with Cyrillic names': 'Библиотека создаётся в папке с кириллическим именем',
+  'library adds, scans and serves books from another drive': 'Библиотека добавляет, сканирует и открывает книги с другого диска',
   'scan finds every book': 'Сканирование находит все книги',
   'metadata is read from EPUB and FB2 (UTF-8 and Windows-1251)': 'Название и автор читаются из EPUB и FB2 (UTF-8 и Windows-1251)',
   'covers are extracted and thumbnails generated (sharp)': 'Обложки извлекаются, миниатюры создаются',
@@ -193,14 +195,57 @@ async function installBundle() {
 
 const fixtures = {};
 
-function writeFixture(relative, data) {
-  const file = path.join(libraryDir, ...relative.split('/'));
+function writeFixtureAt(baseDir, relative, data) {
+  const file = path.join(baseDir, ...relative.split('/'));
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, data);
   // BookOrbit waits for recently modified files to "settle"; these are finished.
   const past = new Date(Date.now() - 3 * 3600 * 1000);
   fs.utimesSync(file, past, past);
   return { file, sha256: crypto.createHash('sha256').update(data).digest('hex'), size: data.length };
+}
+
+function writeFixture(relative, data) {
+  return writeFixtureAt(libraryDir, relative, data);
+}
+
+function prepareOtherDriveFixtures() {
+  if (!IS_WIN) return null;
+  const appDriveRoot = path.parse(root).root.toUpperCase();
+  const candidates = [];
+  for (const dir of [process.env.PUBLIC, os.tmpdir()]) {
+    if (dir && fs.existsSync(dir) && path.parse(dir).root.toUpperCase() !== appDriveRoot) candidates.push(dir);
+  }
+  for (let code = 67; code <= 90; code++) {
+    const driveRoot = `${String.fromCharCode(code)}:\\`;
+    if (driveRoot !== appDriveRoot && fs.existsSync(driveRoot)) candidates.push(driveRoot);
+  }
+  for (const baseDir of candidates) {
+    const scratch = path.join(baseDir, `BookOrbitSmokeDrive-${process.pid}`);
+    try {
+      const dir = path.join(scratch, 'Другой диск', 'Классика');
+      fs.mkdirSync(dir, { recursive: true });
+      const epub = {
+        title: 'Три сестры',
+        author: 'Антон Чехов',
+        ...writeFixtureAt(dir, 'Антон Чехов/Три сестры.epub', makeEpub({ title: 'Три сестры', author: 'Антон Чехов', language: 'ru' })),
+      };
+      const fb2 = {
+        title: 'Отцы и дети',
+        author: 'Иван Тургенев',
+        ...writeFixtureAt(dir, 'Иван Тургенев/Отцы и дети.fb2', makeFb2({ title: 'Отцы и дети', firstName: 'Иван', lastName: 'Тургенев' })),
+      };
+      const driveRoot = path.parse(dir).root;
+      return { scratch, dir, driveRoot, letter: driveRoot[0].toUpperCase(), epub, fb2 };
+    } catch {
+      try {
+        fs.rmSync(scratch, { recursive: true, force: true });
+      } catch {
+        // try the next candidate drive
+      }
+    }
+  }
+  return null;
 }
 
 async function createFixtures(tools) {
@@ -235,6 +280,7 @@ async function createFixtures(tools) {
       // the fixture moved upstream; DjVu is then only checked for presence of the tools
     }
   }
+  fixtures.otherDrive = prepareOtherDriveFixtures();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -508,6 +554,7 @@ async function main() {
 
   // ---- first start ------------------------------------------------------------------------
   let libraryId = null;
+  let otherLibraryId = null;
   let books = [];
   const byTitle = (title) => books.find((book) => book.title === title);
 
@@ -714,6 +761,87 @@ async function main() {
     note('skip DjVu check: DjVuLibre is not part of this bundle');
   }
 
+  if (IS_WIN) {
+    let otherDriveLinkDir = null;
+    await check('folder picker lists every local drive and browses another drive', async () => {
+      const rootListing = await api('GET', '/path/listing');
+      expect(rootListing.status === 200 && rootListing.json?.state === 'ok', `HTTP ${rootListing.status} ${rootListing.text.slice(0, 200)}`);
+      const names = (rootListing.json.entries ?? []).map((entry) => entry.name);
+      const appLetter = path.parse(root).root[0].toUpperCase();
+      expect(names.includes('Books') && names.includes(appLetter), `browse root entries: ${names.join(', ')}`);
+      if (!fixtures.otherDrive) throw new Skipped(`this machine has only one writable local drive (${appLetter}:)`);
+      expect(names.includes(fixtures.otherDrive.letter), `drive ${fixtures.otherDrive.letter}: is missing from ${names.join(', ')}`);
+
+      const relFromDrive = path.relative(fixtures.otherDrive.driveRoot, fixtures.otherDrive.dir);
+      otherDriveLinkDir = path.join(rootListing.json.path, fixtures.otherDrive.letter, relFromDrive);
+      const parentListing = await api('GET', `/path/listing?path=${encodeURIComponent(path.dirname(otherDriveLinkDir))}`);
+      expect(parentListing.status === 200 && parentListing.json?.state === 'ok', `parent listing: HTTP ${parentListing.status} ${parentListing.text.slice(0, 200)}`);
+      expect(
+        (parentListing.json.entries ?? []).some((entry) => entry.name === path.basename(fixtures.otherDrive.dir)),
+        `folder "${path.basename(fixtures.otherDrive.dir)}" not listed under ${path.dirname(otherDriveLinkDir)}`,
+      );
+
+      const prescan = await api('POST', '/libraries/prescan', { body: { paths: [otherDriveLinkDir] } });
+      expect((prescan.status === 200 || prescan.status === 201) && prescan.json?.paths?.[0]?.accessible === true, `prescan: HTTP ${prescan.status} ${prescan.text.slice(0, 200)}`);
+      expect(prescan.json.paths[0].fileCount === 2, `prescan counted ${prescan.json.paths[0].fileCount} files, expected 2`);
+      return `browse root [${names.join(', ')}]; browsed ${fixtures.otherDrive.letter}: (app is on ${appLetter}:)`;
+    });
+
+    await check('library adds, scans and serves books from another drive', async () => {
+      if (!fixtures.otherDrive || !otherDriveLinkDir) throw new Skipped('no second writable local drive on this machine');
+      const created = await api('POST', '/libraries', { body: { name: 'Другой диск', icon: 'book', folders: [otherDriveLinkDir] } });
+      expect(created.status === 201 && created.json?.id, `HTTP ${created.status} ${created.text.slice(0, 300)}`);
+      otherLibraryId = created.json.id;
+
+      // The library must record the real path on the other drive, not the junction inside data\drives.
+      const places = await api('GET', '/path/places');
+      expect(places.status === 200, `places: HTTP ${places.status}`);
+      const storedLibrary = (places.json?.libraries ?? []).find((entry) => entry.id === otherLibraryId);
+      const expectedReal = fs.realpathSync.native(fixtures.otherDrive.dir);
+      expect(
+        storedLibrary && storedLibrary.folders?.[0]?.toLowerCase() === expectedReal.toLowerCase(),
+        `stored folders ${JSON.stringify(storedLibrary?.folders)}, expected [${JSON.stringify(expectedReal)}]`,
+      );
+
+      const begin = Date.now();
+      let triggered = false;
+      for (;;) {
+        const history = (await api('GET', `/scanner/libraries/${otherLibraryId}/scan-history`)).json ?? [];
+        const latest = history[0];
+        if (latest?.status === 'completed') break;
+        if (latest && latest.status !== 'running' && latest.status !== 'pending') throw new Error(`scan ended with ${latest.status}: ${latest.errorMessage}`);
+        if (!latest && !triggered && Date.now() - begin > 5000) {
+          await api('POST', `/scanner/libraries/${otherLibraryId}/scan`);
+          triggered = true;
+        }
+        expect(Date.now() - begin < 180000, 'scan of the other-drive library did not finish within 3 minutes');
+        await sleep(1000);
+      }
+
+      const otherBooks = await listBooks(otherLibraryId);
+      for (const item of [fixtures.otherDrive.epub, fixtures.otherDrive.fb2]) {
+        const book = otherBooks.find((candidate) => candidate.title === item.title);
+        expect(book, `book "${item.title}" from ${fixtures.otherDrive.letter}: is missing`);
+        expect(authorNames(book).includes(item.author), `"${item.title}": authors ${JSON.stringify(authorNames(book))}`);
+        expect(book.hasCover, `"${item.title}" has no cover`);
+      }
+
+      const epubBook = otherBooks.find((candidate) => candidate.title === fixtures.otherDrive.epub.title);
+      const chapter = await fetchBytes(`/epub/${epubBook.id}/file/OEBPS/chapter1.xhtml`);
+      expect(chapter.status === 200 && chapter.bytes.toString('utf8').includes('Три сестры'), `chapter: HTTP ${chapter.status}`);
+      const download = await fetchBytes(`/books/files/${epubBook.files[0].id}/download`);
+      const sha256 = crypto.createHash('sha256').update(download.bytes).digest('hex');
+      expect(download.status === 200 && sha256 === fixtures.otherDrive.epub.sha256, 'downloaded bytes from the other drive differ');
+
+      const overlap = await api('POST', '/libraries/prescan', {
+        body: { paths: [path.join(fixtures.otherDrive.dir, 'Антон Чехов'), path.join(otherDriveLinkDir, 'Антон Чехов')] },
+      });
+      expect(overlap.json?.paths?.[0]?.overlapLibrary === 'Другой диск', `direct overlap check: ${overlap.text.slice(0, 200)}`);
+      expect(overlap.json?.paths?.[1]?.overlapLibrary === 'Другой диск', `link overlap check: ${overlap.text.slice(0, 200)}`);
+      return `stored as ${storedLibrary.folders[0]}; 2 books scanned, read and verified`;
+    });
+  }
+
   await check('a second start notices the running instance', async () => {
     const result = await run(p.node, [p.launcher, '--no-browser'], { cwd: root, env: launcherEnv(), timeoutMs: 60000 });
     expect(result.code === 0 && /уже запущен/.test(result.output), `exit ${result.code}: ${result.output.slice(-300)}`);
@@ -911,6 +1039,13 @@ async function main() {
     expect(cover.status === 200 && imageKind(cover.bytes), `cover: HTTP ${cover.status}`);
     const download = await fetchBytes(`/books/files/${byTitle(fixtures.epubEn.title).files[0].id}/download`);
     expect(download.status === 200 && download.bytes.length === fixtures.epubEn.size, `download: HTTP ${download.status}`);
+    if (otherLibraryId && fixtures.otherDrive) {
+      const otherBooks = await listBooks(otherLibraryId);
+      expect(otherBooks.length === 2, `other-drive library has ${otherBooks.length} books after moving the app, expected 2`);
+      const otherEpub = otherBooks.find((candidate) => candidate.title === fixtures.otherDrive.epub.title);
+      const otherDownload = await fetchBytes(`/books/files/${otherEpub.files[0].id}/download`);
+      expect(otherDownload.status === 200 && otherDownload.bytes.length === fixtures.otherDrive.epub.size, `other-drive download after move: HTTP ${otherDownload.status}`);
+    }
     return `started in ${fourth.seconds} s from ${root}`;
   });
 
@@ -991,6 +1126,7 @@ async function main() {
     const entries = fs.readdirSync(paths().logs);
     expect(entries.includes('launcher.log') && entries.includes('server.log'), `logs: ${entries.join(', ')}`);
     const temp = fs.readdirSync(path.join(root, 'data'));
+    expect(!temp.includes('drives'), `runtime drive links folder was left behind in data: ${temp.join(', ')}`);
     return `data folder: ${temp.join(', ')}`;
   });
 }
@@ -1029,6 +1165,7 @@ try {
 } finally {
   await forceCleanup();
   if (ownWindowUsed && checks.some((item) => !item.ok)) await killStrays();
+  if (fixtures.otherDrive?.scratch) await removeWithRetry(fixtures.otherDrive.scratch);
 }
 
 const failed = checks.filter((item) => !item.ok);

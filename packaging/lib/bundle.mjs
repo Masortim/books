@@ -43,9 +43,10 @@ export async function assembleBundle(ctx, state) {
   const revision = state.revision ?? 'dev';
   const info = {
     name: 'BookOrbit portable build for Windows (unofficial)',
-    notice: 'Unofficial packaging of an unmodified BookOrbit build. Not an official BookOrbit release.',
+    notice: 'Unofficial packaging of a modified BookOrbit build (patched: library folders and books on other drives). Not an official BookOrbit release.',
     appVersion: upstream.version,
     upstream: { repository: upstream.repo.replace(/\.git$/, ''), tag: upstream.tag, commit: upstream.commit },
+    patches: upstream.patches ?? [],
     packageRevision: revision,
     builtAt: new Date().toISOString(),
     builtBy: process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
@@ -110,6 +111,7 @@ export async function verifyBundle(ctx, bundle) {
   // 2. Required files.
   const required = ['app/dist/main.js', 'app/dist/scripts/migrate.js', 'app/public/index.html', 'app/migrations', 'app/locales', 'runtime/launcher/launcher.mjs',
     'runtime/launcher/server-preload.cjs', 'Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'README.txt', 'LICENSE', 'NOTICE', 'ADDITIONAL_TERMS.md', 'THIRD-PARTY-NOTICES.txt', 'build-info.json'];
+  for (const entry of bundle.info.patches ?? []) required.push(`app/patches/${path.basename(entry.file)}`);
   if (bundle.hasRuntime) {
     required.push('runtime/node/node.exe', 'runtime/tools/ffmpeg/bin/ffmpeg.exe', 'runtime/tools/ffmpeg/bin/ffprobe.exe', 'runtime/tools/poppler/bin/pdftoppm.exe',
       'runtime/tools/poppler/bin/pdfinfo.exe', 'runtime/pgsql/lib/vector.dll', 'runtime/pgsql/share/extension/vector.control',

@@ -36,8 +36,9 @@ const checks = (smoke.checks ?? []).filter((check) => !check.skipped);
 // Could not be carried out on the build machine: listed separately, they say nothing about the archive.
 const notRun = (smoke.checks ?? []).filter((check) => check.skipped);
 const components = (runtime?.components ?? []).map((component) => `| ${component.name} | ${component.version} |`).join('\n');
-const notes = `**Неофициальная** портативная сборка [BookOrbit ${version}](${upstreamUrl}/releases/tag/${upstream.tag}) для Windows 10/11 (x64).
-Работает без установки и без Docker: в архиве уже есть всё необходимое. Исходный код BookOrbit не изменён.
+const modifiedDate = new Date().toISOString().slice(0, 10);
+const notes = `**Неофициальная модифицированная** портативная сборка [BookOrbit ${version}](${upstreamUrl}/releases/tag/${upstream.tag}) для Windows 10/11 (x64), дата модификации: ${modifiedDate}.
+Работает без установки и без Docker: в архиве уже есть всё необходимое. В сборку включён патч поддержки всех локальных дисков Windows (\`app\\patches\` в архиве): папки и книги можно добавлять в библиотеку с любого диска компьютера, а не только с того диска, где лежит программа.
 Авторы BookOrbit эту сборку не выпускали и поддержку по ней не оказывают.
 
 ## Как пользоваться
@@ -46,7 +47,8 @@ const notes = `**Неофициальная** портативная сборк�
 2. Распакуйте архив **целиком** в папку на локальном диске, лучше с коротким путём, например \`C:\\BookOrbit\`.
 3. Запустите \`Start-BookOrbit.cmd\`. Если Windows предупредит о неизвестном издателе — «Подробнее» → «Выполнить в любом случае».
 4. Откроется браузер (\`http://localhost:3000\`). Создайте учётную запись администратора; код установки для поля «Setup token» показан в окне BookOrbit и уже скопирован в буфер обмена.
-5. Чтобы остановить, нажмите Ctrl+C в окне BookOrbit, закройте его или запустите \`Stop-BookOrbit.cmd\`.
+5. Создайте библиотеку и выберите папку с книгами на любом диске компьютера (в окне выбора папки видны \`Books\` и все локальные диски \`C\`, \`D\`, \`E\`, …).
+6. Чтобы остановить, нажмите Ctrl+C в окне BookOrbit, закройте его или запустите \`Stop-BookOrbit.cmd\`.
 
 Все данные хранятся в папке \`data\` рядом с программой. Подробности, настройки, резервные копии и ограничения — в файле \`README.txt\` внутри архива.
 
@@ -54,7 +56,7 @@ const notes = `**Неофициальная** портативная сборк�
 
 | Компонент | Версия |
 | --- | --- |
-| BookOrbit | ${version} (\`${upstream.commit.slice(0, 12)}\`) |
+| BookOrbit | ${version} (\`${upstream.commit.slice(0, 12)}\` + патч дисков Windows) |
 ${components}
 
 ## Проверка
@@ -78,7 +80,7 @@ SHA-256  ${pkg.sha256}
 - Не включены: поставщик метаданных Kobo на Python и отдельная служба озвучивания (read-aloud worker).
 - BookOrbit официально не тестируется в Windows; отдельные функции могут вести себя иначе, чем в Docker.
 
-Лицензии: BookOrbit — AGPL-3.0 с дополнительными условиями (\`LICENSE\`, \`NOTICE\`, \`ADDITIONAL_TERMS.md\` в архиве); остальные компоненты — \`THIRD-PARTY-NOTICES.txt\`.
+Лицензии и исходный код: BookOrbit — AGPL-3.0 с дополнительными условиями (\`LICENSE\`, \`NOTICE\`, \`ADDITIONAL_TERMS.md\` и патч в \`app\\patches\` внутри архива); остальные компоненты — \`THIRD-PARTY-NOTICES.txt\`.
 `;
 
 const notesFile = path.join(work, 'release-notes.md');

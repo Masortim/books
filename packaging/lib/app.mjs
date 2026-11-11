@@ -1,23 +1,64 @@
-// Builds BookOrbit from the pinned, unmodified upstream source and lays out the application
-// folder the same way the official container image does (/app).
+// Builds BookOrbit from the pinned upstream source (with the portable patches in packaging/patches/)
+// and lays out the application folder the same way the official container image does (/app).
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { IS_WIN, copyDir, directoryStats, download, extractTarGz, formatBytes, log, mkdirp, moveDir, readJson, rmrf, sh, walk, warn, writeJson } from './util.mjs';
+import { IS_WIN, copyDir, directoryStats, download, extractTarGz, formatBytes, hashFile, log, mkdirp, moveDir, readJson, rmrf, sh, walk, warn, writeJson } from './util.mjs';
 
 const git = (args, options = {}) => sh('git', args, { logName: 'upstream', ...options });
 
-/** Clones the upstream repository at the pinned tag and verifies the commit it resolves to. */
+/** True when every patch recorded in sources.json has landed in the checkout (marker strings). */
+function patchesApplied(dir, patches) {
+  for (const entry of patches) {
+    const [rel, marker] = entry.marker.split(':');
+    let text = '';
+    try {
+      text = fs.readFileSync(path.join(dir, rel), 'utf8');
+    } catch {
+      return false;
+    }
+    if (!text.includes(marker)) return false;
+  }
+  return true;
+}
+
+/** Verifies every patch file against sources.json and applies it to a clean checkout. */
+async function applyPatches(ctx, dir) {
+  const patches = ctx.sources.patches ?? [];
+  for (const entry of patches) {
+    const file = path.join(ctx.packaging, entry.file);
+    const sha256 = await hashFile(file);
+    if (sha256 !== entry.sha256) {
+      throw new Error(`Patch ${entry.file} does not match sources.json: expected sha256 ${entry.sha256}, got ${sha256}.`);
+    }
+    const check = await git(['-C', dir, 'apply', '--check', file], { allowFail: true, quiet: true });
+    if (check.code !== 0) {
+      throw new Error(`Patch ${entry.file} does not apply cleanly to upstream ${ctx.sources.upstream.tag}@${ctx.sources.upstream.commit}: ${check.output.trim() || 'no output'}`);
+    }
+    await git(['-C', dir, 'apply', file], { quiet: true });
+    log(`patch applied: ${entry.file}`);
+  }
+  if (!patchesApplied(dir, patches)) {
+    throw new Error(`Patches were applied but their marker strings are missing from ${dir}.`);
+  }
+}
+
+/** Clones the upstream repository at the pinned tag, verifies the commit it resolves to and applies
+ * the portable patches (the portable build ships a modified BookOrbit, see packaging/patches/). */
 export async function fetchUpstream(ctx) {
   const { repo, tag, commit } = ctx.sources.upstream;
+  const patches = ctx.sources.patches ?? [];
   const dir = ctx.paths.upstream;
   let head = null;
   if (fs.existsSync(path.join(dir, '.git'))) {
     head = (await git(['-C', dir, 'rev-parse', 'HEAD'], { allowFail: true, quiet: true })).output.trim();
-    const dirty = (await git(['-C', dir, 'status', '--porcelain', '--untracked-files=no'], { allowFail: true, quiet: true })).output.trim();
-    if ((commit && head !== commit) || dirty) {
-      log(`upstream checkout is ${dirty ? 'modified' : `at ${head}`}; cloning again`);
+    if (commit && head !== commit) {
+      log(`upstream checkout is at ${head}; cloning again`);
       head = null;
+    } else if (head) {
+      // Restore the clean upstream tree so re-running the stage applies the current patches cleanly.
+      await git(['-C', dir, 'reset', '--hard', 'HEAD'], { quiet: true });
+      await git(['-C', dir, 'clean', '-fd'], { quiet: true });
     }
   }
   if (!head) {
@@ -30,9 +71,10 @@ export async function fetchUpstream(ctx) {
     throw new Error(`Upstream tag ${tag} resolves to ${head}, but ${commit} is pinned in sources.json. The tag was moved or the pin is stale.`);
   }
   if (!commit) warn(`upstream commit is not pinned; building ${tag} at ${head}`);
+  await applyPatches(ctx, dir);
   const version = tag;
-  log(`upstream ${repo} ${tag} @ ${head}`);
-  return { repo, tag, commit: head, version };
+  log(`upstream ${repo} ${tag} @ ${head} + ${patches.length} patch(es)`);
+  return { repo, tag, commit: head, version, patches: patches.map((entry) => ({ file: entry.file, sha256: entry.sha256 })) };
 }
 
 /** Provides the Node.js that builds (and on Windows also ships) and pnpm at the pinned versions. */
@@ -128,6 +170,39 @@ function prune(root, { patterns }) {
 
 const DEVELOPER_ONLY = [/\.map$/i, /\.d\.[cm]?ts$/i, /\.tsbuildinfo$/i];
 
+/**
+ * Upstream's additional terms require a modified version to say so prominently, with a modification
+ * date and a pointer to the corresponding source. Appended to the copy that travels inside the
+ * application folder (the same statement also opens README.txt).
+ */
+function appendModifiedVersionNotice(file, { upstream, patches }) {
+  const date = new Date().toISOString().slice(0, 10);
+  const patchList = patches.map((entry) => `app/patches/${path.basename(entry.file)} (sha256 ${entry.sha256})`).join(', ');
+  const lines = [
+    '',
+    '---',
+    '',
+    '# Portable build modifications (Masortim/books)',
+    '',
+    'This is a modified version of BookOrbit and is not an official BookOrbit release.',
+    '',
+    `Modified on ${date} by the unofficial portable Windows build (https://github.com/Masortim/books).`,
+    '',
+    `Upstream: BookOrbit ${upstream.tag} @ ${upstream.commit} (${upstream.repo.replace(/\.git$/, '')})`,
+    '',
+    'Modifications: the folder picker and the library folder rules accept folders on other drives,',
+    'reached through per-drive links (junctions) placed in the library browse root; a library folder',
+    'is stored by its real path, so the portable folder can be moved between drives; the web client',
+    'handles Windows drive paths. Everything else follows the upstream release.',
+    '',
+    'Complete corresponding source for this exact modified version: the upstream checkout of',
+    `${upstream.tag} @ ${upstream.commit} plus ${patchList || 'the patch files in app/patches/'}`,
+    'inside this archive; the packaging and launcher scripts live at https://github.com/Masortim/books.',
+    '',
+  ];
+  fs.appendFileSync(file, lines.join('\n'));
+}
+
 /** Installs dependencies, builds server and web client, and assembles `<work>/app`. */
 export async function buildApp(ctx, upstream, toolchain) {
   const src = ctx.paths.upstream;
@@ -171,6 +246,12 @@ export async function buildApp(ctx, upstream, toolchain) {
   copyDir(path.join(src, 'client', 'src', 'locales'), path.join(app, 'locales'));
   copyDir(path.join(src, 'koreader-plugin', 'bookorbit.koplugin'), path.join(app, 'koreader-plugin', 'bookorbit.koplugin'));
   for (const name of ['LICENSE', 'NOTICE', 'ADDITIONAL_TERMS.md']) fs.copyFileSync(path.join(src, name), path.join(app, name));
+  // The portable build ships a modified BookOrbit: upstream's additional terms travel along with a
+  // prominent modified-version notice, as those terms require (see packaging/patches/README.md).
+  appendModifiedVersionNotice(path.join(app, 'ADDITIONAL_TERMS.md'), { upstream, patches: upstream.patches ?? [] });
+  // The patch files themselves: the exact modified source is the upstream checkout plus these.
+  const patchesDir = mkdirp(path.join(app, 'patches'));
+  for (const entry of upstream.patches ?? []) fs.copyFileSync(path.join(ctx.packaging, entry.file), path.join(patchesDir, path.basename(entry.file)));
   rmrf(deploy);
 
   const before = directoryStats(app);
@@ -196,6 +277,8 @@ export async function buildApp(ctx, upstream, toolchain) {
   const info = {
     version: upstream.version,
     commit: upstream.commit,
+    modified: (upstream.patches ?? []).length > 0,
+    patches: (upstream.patches ?? []).map((entry) => ({ file: path.basename(entry.file), sha256: entry.sha256 })),
     files: after.files,
     bytes: after.bytes,
     longestPath: after.longestPath.split(path.sep).join('/'),

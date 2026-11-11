@@ -2,11 +2,12 @@
 * text=auto
 
 # Scripts and data read by tools: always LF.
-*.mjs  text eol=lf
-*.cjs  text eol=lf
-*.json text eol=lf
-*.yml  text eol=lf
-*.md   text eol=lf
+*.mjs   text eol=lf
+*.cjs   text eol=lf
+*.json  text eol=lf
+*.yml   text eol=lf
+*.md    text eol=lf
+*.patch text eol=lf
 
 # Windows batch files must keep CRLF line endings.
 *.cmd  text eol=crlf
