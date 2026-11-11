@@ -9,10 +9,12 @@ on:
     paths:
       - 'packaging/**'
       - '.github/workflows/portable.yml'
+      - '.gitattributes'
   pull_request:
     paths:
       - 'packaging/**'
       - '.github/workflows/portable.yml'
+      - '.gitattributes'
   workflow_dispatch:
     inputs:
       upstream_ref:
