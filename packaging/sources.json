@@ -1,0 +1,51 @@
+{
+  "//": "Pinned inputs of the portable build. Every download is verified against the checksum recorded here.",
+
+  "upstream": {
+    "repo": "https://github.com/bookorbit/bookorbit.git",
+    "tag": "v3.7.0",
+    "commit": "6f8f5f4818eb737dc4d78fc5b5294fc3adb26860"
+  },
+
+  "node": {
+    "version": "26.12.1",
+    "url": "https://nodejs.org/dist/v26.12.1/win-x64/node.exe",
+    "sha256": "1c63f1417e2e26d83ca9a9ec1d548524ab1305bc7209d90ebca56257ff0d84ed",
+    "licenseUrl": "https://raw.githubusercontent.com/nodejs/node/v26.12.1/LICENSE"
+  },
+
+  "pnpm": {
+    "version": "11.28.9",
+    "url": "https://registry.npmjs.org/pnpm/-/pnpm-11.28.9.tgz",
+    "integrity": "sha512-NUIc6icg7KP1rXIrZ+jvGPTTzUdF7S/P6w3CiNTpQ3+tOHDZHuboPyaPD29+D2JyMxexlhe7Re5DMxcu9RFZ+A=="
+  },
+
+  "postgresql": {
+    "version": "18.6-2",
+    "url": "https://get.enterprisedb.com/postgresql/postgresql-18.6-2-windows-x64-binaries.zip",
+    "sha256": "41bb1496f60666d3745ae8a855753b877d14fa9e34667f266867635b790fc323"
+  },
+
+  "pgvector": {
+    "repo": "https://github.com/pgvector/pgvector.git",
+    "tag": "v0.8.7",
+    "commit": "f37c13f68b57d2c3472b2214fbcff699d6d34876"
+  },
+
+  "ffmpeg": {
+    "version": "n9.0.2-39-g7adfbe40dc",
+    "variant": "win64 lgpl shared",
+    "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0.zip",
+    "sha256": "e907b01fa4783913151237e37df2a10fa97d99a1598a021bf59d4ae62ffed4c0"
+  },
+
+  "poppler": {
+    "version": "26.09.0-0",
+    "url": "https://github.com/oschwartz10612/poppler-windows/releases/download/v26.09.0-0/Release-26.09.0-0.zip",
+    "sha256": "7a6f256a0ddf7536182246a5733331bf4677cbcc34f4663774947ad34556c8d0"
+  },
+
+  "djvulibre": {
+    "msys2Package": "mingw-w64-ucrt-x86_64-djvulibre"
+  }
+}

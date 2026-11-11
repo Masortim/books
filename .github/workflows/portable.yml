@@ -1,0 +1,107 @@
+name: Portable Windows build
+
+# Builds the unofficial portable Windows package of BookOrbit, checks that it is
+# self-contained, runs it end to end and - on main - publishes it as a release.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/**'
+      - '.github/workflows/portable.yml'
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - '.github/workflows/portable.yml'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'BookOrbit release tag to build. Empty: the release pinned in packaging/sources.json.'
+        required: false
+        type: string
+      publish:
+        description: 'Publish the tested archive as a GitHub release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write # create the release
+  checks: write # publish the build report on the commit
+
+concurrency:
+  group: portable-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, verify and smoke-test
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      BO_BUILD_NUMBER: ${{ github.run_number }}
+      BO_UPSTREAM_REF: ${{ inputs.upstream_ref }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore cached downloads and build results
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .work/downloads
+            .work/app
+            .work/runtime
+            .work/state.json
+          # The same inputs build.mjs fingerprints: a change in any of them rebuilds app and runtime.
+          key: portable-v1-${{ hashFiles('packaging/sources.json', 'packaging/build.mjs', 'packaging/lib/app.mjs', 'packaging/lib/runtime.mjs', 'packaging/lib/util.mjs', 'packaging/lib/pe.mjs') }}-${{ inputs.upstream_ref }}
+          restore-keys: |
+            portable-v1-
+
+      - name: Build, verify and smoke-test the package
+        run: node packaging/build.mjs
+
+      - name: Publish the build report
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPORT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: node packaging/ci-report.mjs
+
+      - name: Save downloads and build results for the next run
+        if: always() && steps.cache.outputs.cache-hit != 'true' && hashFiles('.work/app/.complete') != '' && hashFiles('.work/runtime/.complete') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .work/downloads
+            .work/app
+            .work/runtime
+            .work/state.json
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Keep the build logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portable-build-logs
+          path: |
+            .work/logs
+            .work/report.md
+            .work/report.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # The archive itself is published as a release asset only: it is too large to keep as a
+      # workflow artifact without eating into the account's artifact storage.
+      - name: Publish the release
+        if: success() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node packaging/release.mjs
+
+      # Pull requests publish nothing; this shows the release notes in the run summary and makes
+      # sure the release step will have everything it needs after the merge.
+      - name: Preview the release notes
+        if: success() && !((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish))
+        run: node packaging/release.mjs --dry-run

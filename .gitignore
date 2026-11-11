@@ -1,0 +1,4 @@
+# Build output of packaging/build.mjs
+/.work/
+node_modules/
+*.zip
