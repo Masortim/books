@@ -70,6 +70,7 @@ const RUSSIAN_TITLES = {
   'closing the BookOrbit window stops everything, the data survives': 'Закрытие окна BookOrbit останавливает сервер и базу данных, данные сохраняются',
   'Start-BookOrbit.cmd and Stop-BookOrbit.cmd work from a folder with Cyrillic letters': 'Start-BookOrbit.cmd и Stop-BookOrbit.cmd работают из папки с кириллицей в пути',
   'database restore from the backup': 'Восстановление базы данных из резервной копии',
+  'in-place update replaces program files and keeps data and multi-drive libraries': 'Обновление Update-BookOrbit.cmd заменяет программу, сохраняя данные и библиотеки на других дисках',
   'folder can be moved: everything still works from the new place': 'Перенос папки программы: на новом месте всё работает',
   'folder with Cyrillic letters in its path: PostgreSQL runs through an ASCII alias': 'Папка программы с кириллицей в пути: база данных, PDF и DjVu работают',
   'nothing was written outside the application folder': 'Данные и журналы лежат в папке программы',
@@ -1014,6 +1015,91 @@ async function main() {
       expect(result.code === 0, `exit ${result.code}: ${result.output.slice(-600)}`);
       expect(!(await postgresRunning()), 'PostgreSQL is still running after the restore');
       return 'restored';
+    });
+  }
+
+  // ---- in-place self-update while running -----------------------------------------------------
+  if (options.zip) {
+    await check('in-place update replaces program files and keeps data and multi-drive libraries', async () => {
+      try {
+        // Simulate an older installed portable revision that is currently running when the user
+        // launches Update-BookOrbit.cmd with a new release archive.
+        const simulatedOld = { ...buildInfo, appVersion: 'v3.7.0', packageRevision: 'v3.7.0-portable.0' };
+        fs.writeFileSync(p.buildInfo, `${JSON.stringify(simulatedOld, null, 2)}\n`);
+
+        let runningBeforeUpdate = null;
+        if (IS_WIN) {
+          runningBeforeUpdate = await startInOwnWindow();
+        } else {
+          runningBeforeUpdate = await startLauncher();
+        }
+
+        const updateResult = IS_WIN
+          ? await run(
+              'powershell.exe',
+              ['-NoProfile', '-NonInteractive', '-Command', '& $env:BO_UPD_CMD $env:BO_UPD_ZIP --no-pause; exit $LASTEXITCODE'],
+              {
+                cwd: os.tmpdir(),
+                env: {
+                  ...process.env,
+                  BO_UPD_CMD: path.join(root, 'Update-BookOrbit.cmd'),
+                  BO_UPD_ZIP: path.resolve(options.zip),
+                },
+                timeoutMs: 600000,
+              },
+            )
+          : await run(p.node, [p.launcher, '--update', path.resolve(options.zip), '--no-pause'], {
+              cwd: os.tmpdir(),
+              env: launcherEnv(),
+              timeoutMs: 600000,
+            });
+        if (!IS_WIN) launcher = null;
+        expect(updateResult.code === 0, `update exited with ${updateResult.code}: ${updateResult.output.slice(-800)}`);
+        expect(
+          (await waitUntilStopped(runningBeforeUpdate.lock, 30000)) !== null,
+          'previous instance was not stopped cleanly during update',
+        );
+
+        const updatedInfo = JSON.parse(fs.readFileSync(p.buildInfo, 'utf8'));
+        expect(
+          updatedInfo.packageRevision === buildInfo.packageRevision && updatedInfo.appVersion === buildInfo.appVersion,
+          `build-info.json after update has ${updatedInfo.packageRevision}, expected ${buildInfo.packageRevision}`,
+        );
+        expect(Array.isArray(updatedInfo.mods) && updatedInfo.mods.length > 0, 'updated build-info.json is missing portable mods');
+        const backupsDir = path.join(root, 'data', 'backups');
+        const autoBackups = fs.existsSync(backupsDir)
+          ? fs.readdirSync(backupsDir).filter((name) => /^before-update-.*\.dump$/.test(name))
+          : [];
+        expect(autoBackups.length >= 1, 'update did not save an automatic before-update-*.dump backup');
+
+        // Start the updated build and verify user accounts, libraries and cross-drive books survived.
+        const afterUpdate = await startLauncher();
+        base = afterUpdate.lock.localUrl;
+        await login(credentials);
+        const mainBooks = await listBooks(libraryId);
+        expect(mainBooks.length === books.length, `${mainBooks.length} books after update, expected ${books.length}`);
+        if (otherLibraryId && fixtures.otherDrive) {
+          const otherBooks = await listBooks(otherLibraryId);
+          expect(otherBooks.length === 2, `other-drive library has ${otherBooks.length} books after update, expected 2`);
+          const browse = await api('GET', '/path/listing');
+          const names = (browse.json?.entries ?? []).map((entry) => entry.name);
+          expect(
+            browse.status === 200 && browse.json?.state === 'ok' && names.includes(fixtures.otherDrive.letter),
+            `browsing drives after update failed: HTTP ${browse.status} (${names.join(', ')})`,
+          );
+          const otherEpub = otherBooks.find((candidate) => candidate.title === fixtures.otherDrive.epub.title);
+          const otherDownload = await fetchBytes(`/books/files/${otherEpub.files[0].id}/download`);
+          expect(
+            otherDownload.status === 200 && otherDownload.bytes.length === fixtures.otherDrive.epub.size,
+            `other-drive book download after update failed: HTTP ${otherDownload.status}`,
+          );
+        }
+        await stopWithCommand();
+        return `updated running v3.7.0-portable.0 -> ${updatedInfo.packageRevision} (${autoBackups[0]}), all books and multi-drive library intact`;
+      } catch (error) {
+        if (IS_WIN) await killStrays();
+        throw error;
+      }
     });
   }
 

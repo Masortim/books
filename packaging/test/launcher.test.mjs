@@ -6,8 +6,18 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { createDriveLinks, defaultBrowseRoot, parseEnvText, removeDriveLinks } from '../launcher/launcher.mjs';
+import {
+  applyPortableUpdate,
+  createDriveLinks,
+  defaultBrowseRoot,
+  isPortableReleaseNewer,
+  parseEnvText,
+  parseGithubRepoSlug,
+  parsePortableReleaseTag,
+  removeDriveLinks,
+} from '../launcher/launcher.mjs';
 import { renderNotices, renderReadme } from '../lib/docs.mjs';
+import { addImport, replaceBraceBlock, writeStandaloneFile } from '../mods/helpers.mjs';
 
 test('config.env: settings, comments and blank lines', () => {
   const values = parseEnvText(['# comment', '; another comment', '', 'PORT=3001', ' HOST = 0.0.0.0 ', 'EMPTY=', 'A=b=c'].join('\r\n'));
@@ -138,4 +148,174 @@ test('docs: README and notices state the modified-version notice and multi-drive
   assert.doesNotMatch(notices, /\bunmodified\b/i);
   assert.match(notices, /modified on 2026-11-10/);
   assert.match(notices, /bookorbit-windows-drives\.patch/);
+  assert.match(readme, /Update-BookOrbit\.cmd/);
+});
+
+test('version comparison: detects newer upstream releases and newer portable revisions', () => {
+  assert.deepEqual(parsePortableReleaseTag('v3.8.0-portable.14'), {
+    raw: 'v3.8.0-portable.14',
+    semver: [3, 8, 0],
+    portableRev: 14,
+    attempt: 0,
+  });
+  assert.equal(
+    isPortableReleaseNewer('v3.8.0-portable.1', { appVersion: 'v3.7.0', packageRevision: 'v3.7.0-portable.12' }),
+    true,
+  );
+  assert.equal(
+    isPortableReleaseNewer('v3.8.0-portable.13', { appVersion: 'v3.8.0', packageRevision: 'v3.8.0-portable.12' }),
+    true,
+  );
+  assert.equal(
+    isPortableReleaseNewer('v3.8.0-portable.12', { appVersion: 'v3.8.0', packageRevision: 'v3.8.0-portable.12' }),
+    false,
+  );
+  assert.equal(
+    isPortableReleaseNewer('v3.7.0-portable.99', { appVersion: 'v3.8.0', packageRevision: 'v3.8.0-portable.1' }),
+    false,
+  );
+  assert.equal(parseGithubRepoSlug('https://github.com/Masortim/books.git'), 'Masortim/books');
+  assert.equal(parseGithubRepoSlug('Masortim/books'), 'Masortim/books');
+});
+
+function createFakeBundle(dir, { version, revision, mods = [{ id: 'windows-drives' }], postgresMajor = 18 } = {}) {
+  fs.mkdirSync(path.join(dir, 'app', 'dist', 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'app', 'public'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'runtime', 'launcher'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'app', 'dist', 'main.js'), `// main ${version}\n`);
+  fs.writeFileSync(path.join(dir, 'app', 'dist', 'scripts', 'migrate.js'), `// migrate ${version}\n`);
+  fs.writeFileSync(path.join(dir, 'app', 'public', 'index.html'), `<html>${version}</html>\n`);
+  fs.writeFileSync(path.join(dir, 'runtime', 'launcher', 'launcher.mjs'), `// launcher ${revision}\n`);
+  fs.writeFileSync(path.join(dir, 'Start-BookOrbit.cmd'), `@echo ${revision}\r\n`);
+  fs.writeFileSync(path.join(dir, 'Stop-BookOrbit.cmd'), `@echo stop\r\n`);
+  fs.writeFileSync(path.join(dir, 'Update-BookOrbit.cmd'), `@echo update\r\n`);
+  fs.writeFileSync(
+    path.join(dir, 'build-info.json'),
+    JSON.stringify({ appVersion: version, packageRevision: revision, mods, postgresMajor }, null, 2),
+  );
+}
+
+test('self-update: swaps program files atomically while preserving data, books, and custom mods', () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-update-test-'));
+  try {
+    const installDir = path.join(scratch, 'installed');
+    const stageRoot = path.join(scratch, 'staged');
+    const stageNested = path.join(stageRoot, 'BookOrbit-Portable');
+
+    createFakeBundle(installDir, { version: 'v3.7.0', revision: 'v3.7.0-portable.12' });
+    fs.mkdirSync(path.join(installDir, 'data', 'pgdata'), { recursive: true });
+    fs.mkdirSync(path.join(installDir, 'books'), { recursive: true });
+    fs.writeFileSync(path.join(installDir, 'data', 'pgdata', 'PG_VERSION'), '18\n');
+    fs.writeFileSync(path.join(installDir, 'data', 'config.env'), 'PORT=3123\n');
+    fs.writeFileSync(path.join(installDir, 'books', 'my-book.epub'), 'precious-user-book');
+
+    createFakeBundle(stageNested, { version: 'v3.8.0', revision: 'v3.8.0-portable.13' });
+
+    const { previousInfo, nextInfo } = applyPortableUpdate({
+      targetRoot: installDir,
+      stagedDir: stageRoot,
+    });
+
+    assert.equal(previousInfo.appVersion, 'v3.7.0');
+    assert.equal(nextInfo.appVersion, 'v3.8.0');
+    assert.match(fs.readFileSync(path.join(installDir, 'app', 'dist', 'main.js'), 'utf8'), /v3\.8\.0/);
+    assert.equal(fs.existsSync(path.join(installDir, 'Update-BookOrbit.cmd')), true);
+    // User data, settings and books remain untouched.
+    assert.equal(fs.readFileSync(path.join(installDir, 'data', 'config.env'), 'utf8'), 'PORT=3123\n');
+    assert.equal(fs.readFileSync(path.join(installDir, 'books', 'my-book.epub'), 'utf8'), 'precious-user-book');
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('self-update: refuses archives missing portable mods or incompatible PostgreSQL major', () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-update-guard-'));
+  try {
+    const installDir = path.join(scratch, 'installed');
+    createFakeBundle(installDir, { version: 'v3.7.0', revision: 'v3.7.0-portable.12' });
+    fs.mkdirSync(path.join(installDir, 'data', 'pgdata'), { recursive: true });
+    fs.writeFileSync(path.join(installDir, 'data', 'pgdata', 'PG_VERSION'), '18\n');
+
+    // 1. Archive without portable modifications is rejected so custom features cannot disappear.
+    const unmodifiedStage = path.join(scratch, 'unmodified');
+    createFakeBundle(unmodifiedStage, { version: 'v3.8.0', revision: 'v3.8.0', mods: [] });
+    assert.throws(
+      () => applyPortableUpdate({ targetRoot: installDir, stagedDir: unmodifiedStage }),
+      /модификац|modifications/i,
+    );
+
+    // 2. Archive with incompatible PostgreSQL major version is rejected before touching files.
+    const pgMismatchStage = path.join(scratch, 'pg19');
+    createFakeBundle(pgMismatchStage, { version: 'v3.8.0', revision: 'v3.8.0-portable.13', postgresMajor: 19 });
+    assert.throws(
+      () => applyPortableUpdate({ targetRoot: installDir, stagedDir: pgMismatchStage }),
+      /PostgreSQL/i,
+    );
+
+    // Installed files remain untouched at v3.7.0.
+    assert.match(fs.readFileSync(path.join(installDir, 'app', 'dist', 'main.js'), 'utf8'), /v3\.7\.0/);
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('mods engine: survives upstream import additions and line shifts without diff collisions', () => {
+  // Simulates the exact kind of upstream change between v3.7.0 and v3.8.0 where new multi-line
+  // imports and helper methods shift line numbers and break static unified-diff patches.
+  const upstreamShifted = [
+    "import fs from 'node:fs/promises';",
+    'import {',
+    '  BadRequestException,',
+    '  ConflictException,',
+    '} from "@nestjs/common";',
+    "import { NewlyAddedUpstreamService } from '../new-feature/new.service';",
+    '',
+    'export class LibraryService {',
+    '  async unrelatedNewUpstreamMethod() {',
+    '    return 42;',
+    '  }',
+    '',
+    '  private async resolvePaths(paths: string[]): Promise<string[]> {',
+    '    return Promise.all(paths.map((item) => fs.realpath(item)));',
+    '  }',
+    '}',
+    '',
+  ].join('\n');
+
+  let transformed = addImport(
+    upstreamShifted,
+    "import { canonicalizeWindowsLibraryFolderPath } from '../path/portable-windows-drives';",
+  );
+  transformed = replaceBraceBlock(
+    transformed,
+    'private async resolvePaths(paths: string[]): Promise<string[]> {',
+    [
+      'private async resolvePaths(paths: string[]): Promise<string[]> {',
+      '    return Promise.all(paths.map((item) => canonicalizeWindowsLibraryFolderPath(item)));',
+      '  }',
+    ].join('\n'),
+  );
+
+  // Applying a second time is strictly idempotent.
+  const secondPass = addImport(
+    transformed,
+    "import { canonicalizeWindowsLibraryFolderPath } from '../path/portable-windows-drives';",
+  );
+  assert.equal(secondPass, transformed);
+  assert.match(transformed, /NewlyAddedUpstreamService/);
+  assert.match(transformed, /canonicalizeWindowsLibraryFolderPath/);
+
+  // Standalone file writer detects collisions if upstream ever creates the same filename.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-mod-collision-'));
+  try {
+    writeStandaloneFile(scratch, 'src/portable-helper.ts', 'export const x = 1;\n');
+    writeStandaloneFile(scratch, 'src/portable-helper.ts', 'export const x = 1;\n'); // idempotent
+    fs.writeFileSync(path.join(scratch, 'src', 'upstream-owned.ts'), 'export const upstream = true;\n');
+    assert.throws(
+      () => writeStandaloneFile(scratch, 'src/upstream-owned.ts', 'export const ours = true;\n'),
+      /collision/i,
+    );
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
 });

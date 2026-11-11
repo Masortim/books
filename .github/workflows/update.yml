@@ -1,0 +1,179 @@
+name: Sync upstream BookOrbit release
+
+# Checks whether upstream BookOrbit has published a new release, applies all portable
+# modifications (packaging/mods/) without unified-diff collisions, verifies and smoke-tests
+# the updated portable Windows package end to end (including multi-drive libraries and
+# in-place self-update), and publishes a new release only when every check passes.
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream BookOrbit tag to update to (empty = latest upstream release)'
+        required: false
+        type: string
+      publish:
+        description: 'Commit updated sources.json to main and publish the tested release'
+        required: false
+        type: boolean
+        default: true
+      force:
+        description: 'Rebuild and test even when sources.json already pins that release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  checks: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check upstream releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      latest_tag: ${{ steps.probe.outputs.latest_tag }}
+      previous_tag: ${{ steps.probe.outputs.previous_tag }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Probe latest upstream release
+        id: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_USE_SYSTEM_CA: '1'
+          TARGET_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          if [ -n "$TARGET_TAG" ]; then
+            node packaging/update-upstream.mjs --check --tag "$TARGET_TAG"
+          else
+            node packaging/update-upstream.mjs --check
+          fi
+
+      - name: Decide whether to build
+        id: decide
+        run: |
+          if [ "${{ steps.probe.outputs.update_available }}" = "true" ] || [ "${{ inputs.force }}" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  update:
+    name: Update, verify and publish (${{ needs.check.outputs.latest_tag }})
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      BO_BUILD_NUMBER: ${{ github.run_number }}
+      NODE_USE_SYSTEM_CA: '1'
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Update sources.json and verify portable mods
+        id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ inputs.upstream_tag }}
+          FORCE_SYNC: ${{ inputs.force }}
+        run: |
+          ARGS=()
+          if [ -n "$TARGET_TAG" ]; then ARGS+=(--tag "$TARGET_TAG"); fi
+          if [ "$FORCE_SYNC" = "true" ]; then ARGS+=(--force); fi
+          node packaging/update-upstream.mjs "${ARGS[@]}"
+
+      - name: Restore cached downloads and runtime
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .work/downloads
+            .work/app
+            .work/runtime
+            .work/state.json
+          key: portable-v1-${{ hashFiles('packaging/sources.json', 'packaging/mods/**', 'packaging/patches/**', 'packaging/build.mjs', 'packaging/lib/app.mjs', 'packaging/lib/runtime.mjs', 'packaging/lib/util.mjs', 'packaging/lib/pe.mjs') }}-
+          restore-keys: |
+            portable-v1-
+
+      - name: Build, verify and smoke-test the updated package
+        run: node packaging/build.mjs
+
+      - name: Publish the build report
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPORT_SHA: ${{ github.sha }}
+        run: node packaging/ci-report.mjs
+
+      - name: Save downloads and build results for the next run
+        if: always() && steps.cache.outputs.cache-hit != 'true' && hashFiles('.work/app/.complete') != '' && hashFiles('.work/runtime/.complete') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .work/downloads
+            .work/app
+            .work/runtime
+            .work/state.json
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Keep the build logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portable-update-logs-${{ needs.check.outputs.latest_tag }}
+          path: |
+            .work/logs
+            .work/report.md
+            .work/report.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Commit updated sources.json and publish the portable release
+        if: success() && (github.event_name == 'schedule' || inputs.publish)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet packaging/sources.json; then
+            git add packaging/sources.json
+            git commit -m "Update upstream BookOrbit to ${{ steps.sync.outputs.latest_tag }}"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
+          TARGET_SHA="$(git rev-parse HEAD)"
+          GITHUB_SHA="$TARGET_SHA" node packaging/release.mjs
+
+      - name: Open an issue if an upstream change requires attention
+        if: failure() && github.event_name == 'schedule'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST_TAG: ${{ needs.check.outputs.latest_tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TITLE="Upstream update to ${LATEST_TAG} failed automated verification"
+          EXISTING="$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')"
+          BODY="Automated update to BookOrbit **${LATEST_TAG}** failed during build or custom-feature verification; no broken release was published.\n\nWorkflow run: ${RUN_URL}"
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$(printf '%b' "$BODY")"
+          else
+            gh issue create --title "$TITLE" --body "$(printf '%b' "$BODY")"
+          fi

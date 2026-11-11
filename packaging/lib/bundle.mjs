@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { resolvePackagingRepoUrl } from './app.mjs';
 import { renderNotices, renderReadme } from './docs.mjs';
 import { isVcRuntimeDll, isWindowsDll, readPeImports } from './pe.mjs';
 import { IS_WIN, copyDir, directoryStats, formatBytes, hashFile, log, mkdirp, rmrf, sh, walk, warn, writeJson, writeWindowsText } from './util.mjs';
@@ -31,7 +32,7 @@ export async function assembleBundle(ctx, state) {
   const launcherSource = path.join(ctx.packaging, 'launcher');
   const launcherTarget = mkdirp(path.join(dir, 'runtime', 'launcher'));
   for (const name of ['launcher.mjs', 'server-preload.cjs']) fs.copyFileSync(path.join(launcherSource, name), path.join(launcherTarget, name));
-  for (const name of ['Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd']) {
+  for (const name of ['Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'Update-BookOrbit.cmd']) {
     // Batch files need CRLF line endings whatever the checkout produced.
     const text = fs.readFileSync(path.join(launcherSource, name), 'utf8').replace(/\r?\n/g, '\r\n');
     fs.writeFileSync(path.join(dir, name), text);
@@ -43,9 +44,11 @@ export async function assembleBundle(ctx, state) {
   const revision = state.revision ?? 'dev';
   const info = {
     name: 'BookOrbit portable build for Windows (unofficial)',
-    notice: 'Unofficial packaging of a modified BookOrbit build (patched: library folders and books on other drives). Not an official BookOrbit release.',
+    notice: 'Unofficial packaging of a modified BookOrbit build (patched: library folders and books on other drives, portable self-update). Not an official BookOrbit release.',
     appVersion: upstream.version,
+    packagingRepository: resolvePackagingRepoUrl(),
     upstream: { repository: upstream.repo.replace(/\.git$/, ''), tag: upstream.tag, commit: upstream.commit },
+    mods: upstream.mods ?? [],
     patches: upstream.patches ?? [],
     packageRevision: revision,
     builtAt: new Date().toISOString(),
@@ -110,8 +113,16 @@ export async function verifyBundle(ctx, bundle) {
 
   // 2. Required files.
   const required = ['app/dist/main.js', 'app/dist/scripts/migrate.js', 'app/public/index.html', 'app/migrations', 'app/locales', 'runtime/launcher/launcher.mjs',
-    'runtime/launcher/server-preload.cjs', 'Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'README.txt', 'LICENSE', 'NOTICE', 'ADDITIONAL_TERMS.md', 'THIRD-PARTY-NOTICES.txt', 'build-info.json'];
-  for (const entry of bundle.info.patches ?? []) required.push(`app/patches/${path.basename(entry.file)}`);
+    'runtime/launcher/server-preload.cjs', 'Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'Update-BookOrbit.cmd', 'README.txt', 'LICENSE', 'NOTICE', 'ADDITIONAL_TERMS.md', 'THIRD-PARTY-NOTICES.txt', 'build-info.json'];
+  for (const entry of bundle.info.patches ?? []) {
+    const rel = `app/patches/${path.basename(entry.file)}`;
+    required.push(rel);
+    const full = path.join(dir, ...rel.split('/'));
+    if (entry.sha256 && fs.existsSync(full)) {
+      const actual = await hashFile(full);
+      if (actual !== entry.sha256) problems.push(`checksum mismatch for ${rel}: expected ${entry.sha256}, got ${actual}`);
+    }
+  }
   if (bundle.hasRuntime) {
     required.push('runtime/node/node.exe', 'runtime/tools/ffmpeg/bin/ffmpeg.exe', 'runtime/tools/ffmpeg/bin/ffprobe.exe', 'runtime/tools/poppler/bin/pdftoppm.exe',
       'runtime/tools/poppler/bin/pdfinfo.exe', 'runtime/pgsql/lib/vector.dll', 'runtime/pgsql/share/extension/vector.control',

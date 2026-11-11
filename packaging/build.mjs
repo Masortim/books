@@ -15,6 +15,7 @@ import { assembleBundle, packageBundle, verifyBundle } from './lib/bundle.mjs';
 import { writeReport } from './lib/report.mjs';
 import { buildRuntime } from './lib/runtime.mjs';
 import { IS_WIN, hashFile, log, mkdirp, readJson, setLogDirectory, sh, writeJson } from './lib/util.mjs';
+import { listModEngineFiles } from './mods/index.mjs';
 
 const PACKAGING = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(PACKAGING, '..');
@@ -44,7 +45,8 @@ async function inputFingerprint(sources) {
   for (const file of ['build.mjs', 'lib/app.mjs', 'lib/runtime.mjs', 'lib/util.mjs', 'lib/pe.mjs']) {
     parts.push(await hashFile(path.join(PACKAGING, file)));
   }
-  // The patches change the built application, so they are part of the fingerprint too.
+  // The mods and any patches change the built application, so they are part of the fingerprint too.
+  for (const modFile of listModEngineFiles()) parts.push(await hashFile(modFile));
   for (const entry of sources.patches ?? []) parts.push(await hashFile(path.join(PACKAGING, entry.file)));
   const { createHash } = await import('node:crypto');
   return createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 20);

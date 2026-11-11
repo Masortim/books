@@ -10,9 +10,21 @@ start "BookOrbit" "%~dp0runtime\node\node.exe" "%~dp0runtime\launcher\launcher.m
 exit /b 0
 
 :direct
-rem With arguments (--stop, --status, --backup, --restore, --help, ...): run in this window.
+if /i "%~1"=="--update" goto selfupdate
+rem With arguments (--stop, --status, --backup, --restore, --check-update, --help, ...): run in this window.
+set "NODE_USE_SYSTEM_CA=1"
 "%~dp0runtime\node\node.exe" "%~dp0runtime\launcher\launcher.mjs" %*
 exit /b %ERRORLEVEL%
+
+:selfupdate
+setlocal EnableDelayedExpansion
+set "APP_DIR=%~dp0."
+set "UPD_DIR=%TEMP%\bookorbit-updater-%RANDOM%%RANDOM%"
+mkdir "%UPD_DIR%" >nul 2>&1
+copy /y "%~dp0runtime\node\node.exe" "%UPD_DIR%\node.exe" >nul
+copy /y "%~dp0runtime\launcher\launcher.mjs" "%UPD_DIR%\launcher.mjs" >nul
+set "NODE_USE_SYSTEM_CA=1"
+pushd "%TEMP%" && "%UPD_DIR%\node.exe" "%UPD_DIR%\launcher.mjs" --root "%APP_DIR%" %* & set "RC=!ERRORLEVEL!" & popd & rd /s /q "%UPD_DIR%" >nul 2>&1 & exit /b !RC!
 
 :notextracted
 chcp 65001 >nul

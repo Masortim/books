@@ -77,6 +77,7 @@ ${rule('-')}
 ${rule('-')}
   Start-BookOrbit.cmd    запуск
   Stop-BookOrbit.cmd     остановка
+  Update-BookOrbit.cmd   автоматическое обновление с сохранением данных и доработок
   data\\                  ВСЕ ваши данные: база, обложки, настройки, журналы
   data\\config.env        настройки (открывается Блокнотом)
   data\\logs\\             журналы работы
@@ -148,11 +149,21 @@ ${rule('-')}
 
 ОБНОВЛЕНИЕ НА НОВУЮ СБОРКУ
 ${rule('-')}
-1. Остановите BookOrbit.
-2. Распакуйте новую сборку в НОВУЮ папку.
-3. Перенесите в неё папку data (и books, если пользуетесь ею) из старой.
-4. Запустите Start-BookOrbit.cmd — база данных обновится сама.
-Перед обновлением сделайте копию папки data.
+Способ 1 — автоматически (рекомендуется):
+  Запустите Update-BookOrbit.cmd (или выполните Start-BookOrbit.cmd --update).
+  Лаунчер сам проверит последнюю портативную сборку (включающую поддержку всех
+  дисков Windows), скачает архив и проверит его контрольную сумму, сохранит
+  страховочную копию базы данных в data\\backups, остановит программу (если она
+  была запущена) и атомарно обновит папки app и runtime, не затрагивая data и
+  books. Если архив уже скачан вручную, перетащите .zip на Update-BookOrbit.cmd
+  или выполните:
+    Start-BookOrbit.cmd --update путь\\к\\bookorbit-…-portable-win-x64.zip
+
+Способ 2 — вручную:
+  1. Остановите BookOrbit (Stop-BookOrbit.cmd).
+  2. Распакуйте новую сборку в новую папку и перенесите в неё папку data
+     (и books, если пользуетесь ею) из старой копии.
+  3. Запустите Start-BookOrbit.cmd — структура базы данных обновится сама.
 
 
 ОГРАНИЧЕНИЯ ЭТОЙ СБОРКИ
@@ -222,6 +233,8 @@ app\\patches, see ADDITIONAL_TERMS.md.
    D, E, ... appear in the folder picker, or paste a path like E:\\Books).
 5. To stop, press Ctrl+C in the BookOrbit window, close it, or run
    Stop-BookOrbit.cmd.
+6. To update in place while preserving data, settings and multi-drive features,
+   run Update-BookOrbit.cmd (or Start-BookOrbit.cmd --update [zip]).
 
 All data lives in the data folder; settings are in data\\config.env.
 If the folder path contains non-Latin letters, a helper link is created in

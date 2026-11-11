@@ -6,13 +6,24 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 const IS_WIN = process.platform === 'win32';
 const EXE = IS_WIN ? '.exe' : '';
 const SELF = fileURLToPath(import.meta.url);
-const ROOT = path.resolve(path.dirname(SELF), '..', '..');
+
+function resolveRootFromArgv(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--root' && argv[i + 1]) return path.resolve(argv[i + 1]);
+  }
+  return path.resolve(path.dirname(SELF), '..', '..');
+}
+
+const ROOT = resolveRootFromArgv(process.argv.slice(2));
 
 const DIR = {
   app: path.join(ROOT, 'app'),
@@ -38,17 +49,18 @@ const FILE = {
   serverLog: path.join(DIR.logs, 'server.log'),
   pgStartLog: path.join(DIR.logs, 'postgres-startup.log'),
   buildInfo: path.join(ROOT, 'build-info.json'),
-  preload: path.join(path.dirname(SELF), 'server-preload.cjs'),
+  preload: path.join(DIR.runtime, 'launcher', 'server-preload.cjs'),
 };
 
 const DB_USER = 'bookorbit';
 const DB_NAME = 'bookorbit';
 const DEFAULT_APP_PORT = 3000;
 const DEFAULT_PG_PORT = 54329;
+const DEFAULT_PORTABLE_REPO = 'https://github.com/Masortim/books';
 /** Keys in config.env that configure the launcher and are not handed to the server. */
-const LAUNCHER_ONLY_KEYS = new Set(['POSTGRES_PASSWORD', 'POSTGRES_PORT', 'OPEN_BROWSER', 'LAUNCHER_LANG']);
+const LAUNCHER_ONLY_KEYS = new Set(['POSTGRES_PASSWORD', 'POSTGRES_PORT', 'OPEN_BROWSER', 'LAUNCHER_LANG', 'PORTABLE_UPDATE_REPO']);
 /** Server variables the launcher owns; values in config.env are ignored. */
-const MANAGED_KEYS = new Set(['NODE_ENV', 'DATABASE_URL', 'APP_DATA_PATH', 'APP_VERSION']);
+const MANAGED_KEYS = new Set(['NODE_ENV', 'DATABASE_URL', 'APP_DATA_PATH', 'APP_VERSION', 'PORTABLE_PACKAGE_REVISION']);
 
 // ---------------------------------------------------------------------------------------------
 // Messages
@@ -67,6 +79,8 @@ const MESSAGES = {
       '  --status           показать, запущен ли BookOrbit',
       '  --backup [файл]    сохранить резервную копию базы данных',
       '  --restore <файл>   восстановить базу данных из резервной копии',
+      '  --update [архив]   обновить программу с сохранением данных и доработок',
+      '  --check-update     проверить наличие новой сборки',
       '  --no-browser       не открывать браузер',
       '  --verbose          показывать журнал сервера в этом окне',
       '  --version          показать версию',
@@ -121,6 +135,22 @@ const MESSAGES = {
     restoreRunning: 'Восстанавливаю базу данных…',
     restoreDone: 'База данных восстановлена. Теперь можно запускать BookOrbit.',
     restoreFailed: 'Не удалось восстановить базу данных.',
+    updateChecking: 'Проверка обновлений портативной сборки…',
+    updateCurrent: (v, r) => `Текущая сборка: ${v}${r ? ` (${r})` : ''}`,
+    updateAlreadyCurrent: (r) => `Установлена актуальная сборка (${r}). Обновление не требуется.`,
+    updateAvailable: (tag, url) => `Доступна новая сборка: ${tag}\n  ${url}`,
+    updateDownloading: (name) => `Скачиваю ${name}…`,
+    updateExtracting: 'Распаковываю и проверяю новую сборку…',
+    updateBackingUp: 'Сохраняю страховочную копию базы данных перед обновлением…',
+    updateApplying: 'Обновляю файлы программы (данные, настройки и библиотеки сохраняются)…',
+    updateDone: (from, to) =>
+      `Обновление завершено: ${from} -> ${to}.\nВсе данные, настройки и библиотеки на всех дисках сохранены.`,
+    updateInvalidArchive: (reason) => `Архив не подходит для обновления портативной сборки:\n  ${reason}`,
+    updateChecksumMismatch: (exp, got) =>
+      `Контрольная сумма скачанного архива не совпала:\n  ожидалось: ${exp}\n  получено:  ${got}`,
+    updateMissingMods:
+      'В архиве отсутствуют модификации портативной сборки (поддержка дисков Windows). Обновление отменено, чтобы не потерять функционал.',
+    updateFailed: 'Не удалось выполнить обновление.',
     staleCleanup: 'Обнаружены остатки прошлого запуска — привожу в порядок…',
     unexpected: 'Непредвиденная ошибка:',
   },
@@ -136,6 +166,8 @@ const MESSAGES = {
       '  --status           tell whether BookOrbit is running',
       '  --backup [file]    save a backup of the database',
       '  --restore <file>   restore the database from a backup',
+      '  --update [zip]     update in place keeping data, settings and custom mods',
+      '  --check-update     check whether a newer portable build is available',
       '  --no-browser       do not open the browser',
       '  --verbose          show the server log in this window',
       '  --version          print the version',
@@ -189,6 +221,22 @@ const MESSAGES = {
     restoreRunning: 'Restoring the database...',
     restoreDone: 'Database restored. BookOrbit can be started now.',
     restoreFailed: 'Could not restore the database.',
+    updateChecking: 'Checking for portable build updates...',
+    updateCurrent: (v, r) => `Current build: ${v}${r ? ` (${r})` : ''}`,
+    updateAlreadyCurrent: (r) => `Already running the latest portable build (${r}).`,
+    updateAvailable: (tag, url) => `A newer portable build is available: ${tag}\n  ${url}`,
+    updateDownloading: (name) => `Downloading ${name}...`,
+    updateExtracting: 'Extracting and verifying the new build...',
+    updateBackingUp: 'Saving a safety backup of the database before updating...',
+    updateApplying: 'Updating program files (data, settings and libraries stay untouched)...',
+    updateDone: (from, to) =>
+      `Update finished: ${from} -> ${to}.\nAll data, settings and libraries across all drives have been preserved.`,
+    updateInvalidArchive: (reason) => `Archive is not a valid portable build:\n  ${reason}`,
+    updateChecksumMismatch: (exp, got) =>
+      `Downloaded archive checksum mismatch:\n  expected: ${exp}\n  actual:   ${got}`,
+    updateMissingMods:
+      'The archive does not contain the portable modifications (multi-drive support). Refusing to overwrite custom functionality.',
+    updateFailed: 'Could not complete the update.',
     staleCleanup: 'Found leftovers of a previous run - cleaning up...',
     unexpected: 'Unexpected error:',
   },
@@ -838,6 +886,14 @@ function appVersion() {
   return readJson(FILE.buildInfo)?.appVersion ?? 'Local build';
 }
 
+export function parseGithubRepoSlug(raw) {
+  const cleaned = String(raw || '').trim().replace(/\/+$/, '');
+  if (!cleaned) return null;
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleaned)) return cleaned.replace(/\.git$/i, '');
+  const match = /github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/i.exec(cleaned);
+  return match ? match[1] : null;
+}
+
 function buildServerEnv(config, pgPort) {
   const env = { ...process.env };
   for (const [key, value] of config.values) {
@@ -853,7 +909,11 @@ function buildServerEnv(config, pgPort) {
     if (/^PG[A-Z]+$/.test(key)) delete env[key];
   }
 
+  const info = readJson(FILE.buildInfo) ?? {};
+  const repoSlug = parseGithubRepoSlug(config.values.get('PORTABLE_UPDATE_REPO') || info.packagingRepository || DEFAULT_PORTABLE_REPO);
+
   env.NODE_ENV = 'production';
+  env.NODE_USE_SYSTEM_CA ??= '1';
   env.PORT = String(config.port);
   env.HOST = config.host;
   env.APP_URL = config.appUrl;
@@ -861,6 +921,10 @@ function buildServerEnv(config, pgPort) {
   env.APP_DATA_PATH = DIR.appData;
   env.LIBRARY_BROWSE_ROOT = config.browseRoot;
   env.APP_VERSION = appVersion();
+  if (info.packageRevision) env.PORTABLE_PACKAGE_REVISION = String(info.packageRevision);
+  if (repoSlug && !config.values.has('PORTABLE_RELEASES_API')) {
+    env.PORTABLE_RELEASES_API = `https://api.github.com/repos/${repoSlug}/releases/latest`;
+  }
   env.JWT_SECRET = config.values.get('JWT_SECRET');
   env.SETUP_BOOTSTRAP_TOKEN = config.setupToken;
   if (tools.ffmpeg && !config.values.has('FFMPEG_PATH')) env.FFMPEG_PATH = tools.ffmpeg;
@@ -1682,11 +1746,353 @@ async function restoreMain(source) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Self-update (preserves data, settings, books and custom portable modifications)
+// ---------------------------------------------------------------------------------------------
+
+const REPLACEABLE_BUNDLE_ITEMS = [
+  'app',
+  'runtime',
+  'licenses',
+  'Start-BookOrbit.cmd',
+  'Stop-BookOrbit.cmd',
+  'Update-BookOrbit.cmd',
+  'README.txt',
+  'build-info.json',
+  'LICENSE',
+  'NOTICE',
+  'ADDITIONAL_TERMS.md',
+  'THIRD-PARTY-NOTICES.txt',
+];
+
+export function parsePortableReleaseTag(raw) {
+  const cleaned = String(raw || '').trim();
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-portable\.(\d+)(?:\.(\d+))?)?$/.exec(cleaned);
+  if (!match) return null;
+  return {
+    raw: cleaned,
+    semver: [Number(match[1]), Number(match[2]), Number(match[3])],
+    portableRev: match[4] !== undefined ? Number(match[4]) : null,
+    attempt: match[5] !== undefined ? Number(match[5]) : 0,
+  };
+}
+
+export function isPortableReleaseNewer(candidateTag, currentInfo = {}) {
+  const next = parsePortableReleaseTag(candidateTag);
+  if (!next) return false;
+  const current =
+    parsePortableReleaseTag(currentInfo?.packageRevision) ??
+    parsePortableReleaseTag(currentInfo?.appVersion);
+  if (!current) return true;
+  for (let i = 0; i < 3; i++) {
+    if (next.semver[i] !== current.semver[i]) return next.semver[i] > current.semver[i];
+  }
+  if (next.portableRev !== null && current.portableRev !== null) {
+    if (next.portableRev !== current.portableRev) return next.portableRev > current.portableRev;
+    return next.attempt > current.attempt;
+  }
+  return next.portableRev !== null && current.portableRev === null;
+}
+
+function sha256OfFile(file) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    fs.createReadStream(file)
+      .on('data', (chunk) => hash.update(chunk))
+      .on('error', reject)
+      .on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+function moveItemSameDrive(from, to) {
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  try {
+    fs.renameSync(from, to);
+  } catch (error) {
+    if (error && error.code === 'EXDEV') {
+      fs.cpSync(from, to, { recursive: true });
+      fs.rmSync(from, { recursive: true, force: true });
+      return;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Atomically replaces program files (`app`, `runtime`, `.cmd`, docs) in `targetRoot` from a staged
+ * extracted archive while keeping `data` and `books` untouched, with automatic rollback on failure.
+ */
+export function applyPortableUpdate({ targetRoot, stagedDir, allowUnmodified = false, log = () => {} }) {
+  const root = path.resolve(targetRoot);
+  const candidateSubfolder = path.join(stagedDir, 'BookOrbit-Portable');
+  const bundleRoot = fs.existsSync(path.join(candidateSubfolder, 'build-info.json')) ? candidateSubfolder : stagedDir;
+
+  const nextInfo = readJson(path.join(bundleRoot, 'build-info.json'));
+  if (!nextInfo || typeof nextInfo !== 'object') {
+    throw new LauncherError(t('updateInvalidArchive', 'build-info.json is missing or unreadable'));
+  }
+
+  const requiredFiles = ['app/dist/main.js', 'app/dist/scripts/migrate.js', 'app/public/index.html'];
+  if (fs.existsSync(path.join(root, 'runtime', 'node', 'node.exe'))) {
+    requiredFiles.push('runtime/node/node.exe', 'runtime/pgsql/bin/postgres.exe');
+  }
+  for (const rel of requiredFiles) {
+    if (!fs.existsSync(path.join(bundleRoot, ...rel.split('/')))) {
+      throw new LauncherError(t('updateInvalidArchive', `${rel} is missing`));
+    }
+  }
+
+  const hasPortableMods =
+    (Array.isArray(nextInfo.mods) && nextInfo.mods.length > 0) ||
+    (Array.isArray(nextInfo.patches) && nextInfo.patches.length > 0);
+  if (!allowUnmodified && !hasPortableMods) {
+    throw new LauncherError(t('updateMissingMods'));
+  }
+
+  const pgVersionFile = path.join(root, 'data', 'pgdata', 'PG_VERSION');
+  if (fs.existsSync(pgVersionFile) && nextInfo.postgresMajor) {
+    const haveMajor = fs.readFileSync(pgVersionFile, 'utf8').trim();
+    const needMajor = String(nextInfo.postgresMajor).trim();
+    if (haveMajor && needMajor && haveMajor !== needMajor) {
+      throw new LauncherError(t('pgMajorMismatch', haveMajor, needMajor));
+    }
+  }
+
+  const previousInfo = readJson(path.join(root, 'build-info.json')) ?? {};
+  const tmpDir = path.join(root, 'data', 'tmp');
+  fs.mkdirSync(tmpDir, { recursive: true });
+
+  // If someone ran runtime\node\node.exe directly on Windows without Update-BookOrbit.cmd, rename
+  // the running executable out of runtime\ first (NTFS allows renaming an open .exe file, which
+  // frees the runtime\ directory itself to be moved).
+  const runtimePrefix = `${path.join(root, 'runtime').toLowerCase()}${path.sep}`;
+  if (IS_WIN && process.execPath.toLowerCase().startsWith(runtimePrefix) && fs.existsSync(process.execPath)) {
+    moveItemSameDrive(process.execPath, path.join(tmpDir, `retired-node-${process.pid}-${Date.now()}.exe`));
+  }
+
+  const rollbackDir = path.join(tmpDir, `update-rollback-${process.pid}-${Date.now()}`);
+  fs.mkdirSync(rollbackDir, { recursive: true });
+  const movedOut = [];
+  const movedIn = [];
+
+  try {
+    for (const item of REPLACEABLE_BUNDLE_ITEMS) {
+      const hasReplacement = fs.existsSync(path.join(bundleRoot, item));
+      const currentPath = path.join(root, item);
+      if (hasReplacement && fs.existsSync(currentPath)) {
+        moveItemSameDrive(currentPath, path.join(rollbackDir, item));
+        movedOut.push(item);
+      }
+    }
+    for (const item of REPLACEABLE_BUNDLE_ITEMS) {
+      const stagedPath = path.join(bundleRoot, item);
+      if (!fs.existsSync(stagedPath)) continue;
+      moveItemSameDrive(stagedPath, path.join(root, item));
+      movedIn.push(item);
+    }
+  } catch (error) {
+    log(`update swap failed (${error?.message ?? error}); rolling back`);
+    for (const item of movedIn.reverse()) {
+      try {
+        fs.rmSync(path.join(root, item), { recursive: true, force: true });
+      } catch {
+        // best effort before restoring previous files
+      }
+    }
+    for (const item of movedOut.reverse()) {
+      try {
+        moveItemSameDrive(path.join(rollbackDir, item), path.join(root, item));
+      } catch {
+        // keep remaining rollback files in rollbackDir for inspection
+      }
+    }
+    throw error;
+  }
+
+  try {
+    fs.rmSync(rollbackDir, { recursive: true, force: true });
+  } catch {
+    // cleaned up on next start by emptyTempFolder()
+  }
+  log(`updated portable installation: ${previousInfo.packageRevision ?? previousInfo.appVersion ?? 'unknown'} -> ${nextInfo.packageRevision ?? nextInfo.appVersion}`);
+  return { previousInfo, nextInfo };
+}
+
+async function fetchGithubJson(url) {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'bookorbit-portable-launcher',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+  if (token && /^https:\/\/api\.github\.com\//i.test(url)) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(url, { redirect: 'follow', headers, signal: AbortSignal.timeout(30000) });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 240)}`);
+  return JSON.parse(text);
+}
+
+async function downloadToFile(url, destFile) {
+  fs.mkdirSync(path.dirname(destFile), { recursive: true });
+  const headers = { 'User-Agent': 'bookorbit-portable-launcher' };
+  const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+  if (token && /^https:\/\/(api\.)?github\.com\//i.test(url)) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(url, { redirect: 'follow', headers, signal: AbortSignal.timeout(30 * 60 * 1000) });
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status} downloading ${url}`);
+  const part = `${destFile}.part`;
+  try {
+    await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(part));
+    fs.renameSync(part, destFile);
+  } catch (error) {
+    fs.rmSync(part, { force: true });
+    throw error;
+  }
+}
+
+async function extractZipToDir(zipFile, destDir) {
+  fs.mkdirSync(destDir, { recursive: true });
+  if (IS_WIN) {
+    const tar = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe');
+    if (fs.existsSync(tar)) {
+      const res = await runCaptured(tar, ['-xf', zipFile, '-C', destDir], { timeoutMs: 15 * 60 * 1000 });
+      if (res.code === 0) return;
+      logLine(`tar.exe -xf failed (exit=${res.code}), falling back to Expand-Archive: ${res.output}`);
+    }
+    const escapedZip = zipFile.replace(/'/g, "''");
+    const escapedDest = destDir.replace(/'/g, "''");
+    const ps = await runCaptured(
+      'powershell.exe',
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `Expand-Archive -LiteralPath '${escapedZip}' -DestinationPath '${escapedDest}' -Force`],
+      { timeoutMs: 20 * 60 * 1000 },
+    );
+    if (ps.code !== 0) throw new LauncherError(t('updateFailed'), { detail: ps.output, logFile: FILE.launcherLog });
+    return;
+  }
+  const unzip = await runCaptured('unzip', ['-q', zipFile, '-d', destDir], { timeoutMs: 10 * 60 * 1000 });
+  if (unzip.code !== 0) throw new LauncherError(t('updateFailed'), { detail: unzip.output, logFile: FILE.launcherLog });
+}
+
+function parseChecksumText(text) {
+  const match = /\b([0-9a-f]{64})\b/i.exec(String(text || ''));
+  return match ? match[1].toLowerCase() : null;
+}
+
+async function updateMain({ source, force, checkOnly }) {
+  ensureFolders();
+  const config = await loadConfig();
+  lang = detectLanguage(config.values.get('LAUNCHER_LANG'));
+
+  const currentInfo = readJson(FILE.buildInfo) ?? {};
+  say(t('updateCurrent', currentInfo.appVersion ?? 'Local build', currentInfo.packageRevision));
+
+  const repoSlug = parseGithubRepoSlug(config.values.get('PORTABLE_UPDATE_REPO') || currentInfo.packagingRepository || DEFAULT_PORTABLE_REPO);
+  let zipPath = null;
+  let expectedSha256 = null;
+  let downloadedDir = null;
+
+  try {
+    if (checkOnly || !source || /^https?:\/\//i.test(source)) {
+      if (!source) {
+        say(t('updateChecking'));
+        const release = await fetchGithubJson(`https://api.github.com/repos/${repoSlug}/releases/latest`);
+        const latestTag = String(release.tag_name ?? '').trim();
+        const newer = isPortableReleaseNewer(latestTag, currentInfo);
+        if (!newer && !force) {
+          say(t('updateAlreadyCurrent', currentInfo.packageRevision ?? currentInfo.appVersion ?? latestTag));
+          return 0;
+        }
+        say(t('updateAvailable', latestTag, release.html_url ?? `https://github.com/${repoSlug}/releases/tag/${latestTag}`));
+        if (checkOnly) return 0;
+
+        const assets = Array.isArray(release.assets) ? release.assets : [];
+        const zipAsset = assets.find((item) => /-portable-win-x64\.zip$/i.test(item.name));
+        if (!zipAsset?.browser_download_url) {
+          throw new LauncherError(t('updateInvalidArchive', `no portable .zip asset found in release ${latestTag}`));
+        }
+        const shaAsset = assets.find((item) => item.name === `${zipAsset.name}.sha256`);
+        downloadedDir = path.join(DIR.tmp, `update-dl-${process.pid}-${Date.now()}`);
+        zipPath = path.join(downloadedDir, zipAsset.name);
+        say(t('updateDownloading', zipAsset.name));
+        await downloadToFile(zipAsset.browser_download_url, zipPath);
+        if (shaAsset?.browser_download_url) {
+          const shaFile = `${zipPath}.sha256`;
+          await downloadToFile(shaAsset.browser_download_url, shaFile);
+          expectedSha256 = parseChecksumText(fs.readFileSync(shaFile, 'utf8'));
+        }
+      } else {
+        if (checkOnly) return 0;
+        downloadedDir = path.join(DIR.tmp, `update-dl-${process.pid}-${Date.now()}`);
+        zipPath = path.join(downloadedDir, path.basename(new URL(source).pathname) || 'update.zip');
+        say(t('updateDownloading', path.basename(zipPath)));
+        await downloadToFile(source, zipPath);
+      }
+    } else {
+      zipPath = path.resolve(source);
+      if (!fs.existsSync(zipPath)) throw new LauncherError(t('restoreNoFile', zipPath));
+      if (fs.existsSync(`${zipPath}.sha256`)) {
+        expectedSha256 = parseChecksumText(fs.readFileSync(`${zipPath}.sha256`, 'utf8'));
+      }
+    }
+
+    if (expectedSha256) {
+      const actualSha256 = await sha256OfFile(zipPath);
+      if (actualSha256.toLowerCase() !== expectedSha256.toLowerCase()) {
+        throw new LauncherError(t('updateChecksumMismatch', expectedSha256, actualSha256));
+      }
+    }
+
+    const stageDir = path.join(DIR.tmp, `update-stage-${process.pid}-${Date.now()}`);
+    try {
+      say(t('updateExtracting'));
+      await extractZipToDir(zipPath, stageDir);
+
+      // If BookOrbit is currently running, save a database backup and stop it cleanly first.
+      if (lockOwnerAlive(readLock())) {
+        say(t('updateBackingUp'));
+        fs.mkdirSync(DIR.backups, { recursive: true });
+        const preBackup = path.join(DIR.backups, `before-update-${timestamp()}.dump`);
+        await backupMain(preBackup);
+        const stopCode = await stopMain();
+        if (stopCode !== 0) throw new LauncherError(t('stopTimeout'));
+      } else {
+        await cleanUpAfterDeadLauncher(config, readLock());
+      }
+      if (config.managedBrowseRoot) removeDriveLinks(config.browseRoot);
+
+      say(t('updateApplying'));
+      const { previousInfo, nextInfo } = applyPortableUpdate({
+        targetRoot: ROOT,
+        stagedDir: stageDir,
+        log: logLine,
+      });
+
+      const fromLabel = previousInfo.packageRevision || previousInfo.appVersion || 'previous';
+      const toLabel = nextInfo.packageRevision || nextInfo.appVersion || 'new';
+      say('');
+      say(t('updateDone', fromLabel, toLabel));
+      return 0;
+    } finally {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (downloadedDir) fs.rmSync(downloadedDir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------------------------
 
 function parseArguments(argv) {
-  const options = { command: 'start', noBrowser: false, verbose: false, pause: false, value: null };
+  const options = {
+    command: 'start',
+    noBrowser: false,
+    verbose: false,
+    pause: false,
+    pauseOnFinish: false,
+    noPause: false,
+    force: false,
+    value: null,
+  };
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index];
     const takeValue = () => {
@@ -1697,7 +2103,9 @@ function parseArguments(argv) {
       }
       return null;
     };
-    if (arg === '--stop') options.command = 'stop';
+    if (arg === '--root') {
+      index++; // handled at startup when resolving ROOT
+    } else if (arg === '--stop') options.command = 'stop';
     else if (arg === '--status') options.command = 'status';
     else if (arg === '--version') options.command = 'version';
     else if (arg === '--help' || arg === '-h' || arg === '/?') options.command = 'help';
@@ -1707,12 +2115,31 @@ function parseArguments(argv) {
     } else if (arg === '--restore') {
       options.command = 'restore';
       options.value = takeValue();
+    } else if (arg === '--update') {
+      options.command = 'update';
+      options.value = takeValue();
+    } else if (arg === '--check-update') {
+      options.command = 'check-update';
     } else if (arg === '--watchdog') {
       options.command = 'watchdog';
       options.value = takeValue();
-    } else if (arg === '--no-browser') options.noBrowser = true;
+    } else if (arg === '--force') options.force = true;
+    else if (arg === '--no-browser') options.noBrowser = true;
     else if (arg === '--verbose') options.verbose = true;
     else if (arg === '--pause-on-error') options.pause = true;
+    else if (arg === '--pause-on-finish') {
+      options.pause = true;
+      options.pauseOnFinish = true;
+    } else if (arg === '--no-pause') {
+      options.noPause = true;
+    } else if (options.command === 'update' && !options.value && !arg.startsWith('--')) {
+      // Drag-and-drop onto Update-BookOrbit.cmd passes the zip path after --update.
+      options.value = arg;
+    }
+  }
+  if (options.noPause) {
+    options.pause = false;
+    options.pauseOnFinish = false;
   }
   return options;
 }
@@ -1740,11 +2167,16 @@ async function main() {
   }
 
   try {
-    if (options.command === 'stop') return await stopMain();
-    if (options.command === 'status') return await statusMain();
-    if (options.command === 'backup') return await backupMain(options.value);
-    if (options.command === 'restore') return await restoreMain(options.value);
-    return await startMain(options);
+    let code;
+    if (options.command === 'stop') code = await stopMain();
+    else if (options.command === 'status') code = await statusMain();
+    else if (options.command === 'backup') code = await backupMain(options.value);
+    else if (options.command === 'restore') code = await restoreMain(options.value);
+    else if (options.command === 'update') code = await updateMain({ source: options.value, force: options.force, checkOnly: false });
+    else if (options.command === 'check-update') code = await updateMain({ source: null, force: options.force, checkOnly: true });
+    else code = await startMain(options);
+    if (options.pauseOnFinish) await pauseBeforeClosing(options);
+    return code;
   } catch (error) {
     sayErr('');
     if (error instanceof LauncherError) {

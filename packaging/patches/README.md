@@ -1,42 +1,19 @@
-# Patches to upstream BookOrbit
+# Модификации портативной сборки и обновление без коллизий
 
-The portable Windows build applies the patch files listed in `packaging/sources.json` to the
-pinned upstream BookOrbit checkout during the `upstream` stage (`packaging/lib/app.mjs`).
-Every patch is checked by SHA-256 and by a post-apply marker before anything is built.
+## Почему статические `.patch`-файлы заменили на `packaging/mods/`
 
-## `bookorbit-windows-drives.patch`
+В BookOrbit выходят частые обновления. Обычный текстовый дифф (`git apply` с привязкой к номерам строк и соседним импортам) ломается при первом же добавлении несвязанного импорта в апстриме (например, уже при переходе с `v3.7.0` на `v3.8.0` в `server/src/modules/library/library.service.ts`).
 
-Upstream BookOrbit is designed for a Linux container where every mounted volume sits below a
-single directory (`LIBRARY_BROWSE_ROOT`, `/`). On Windows each disk has its own drive root
-(`C:\`, `D:\`, `E:\`, ...), so a single `LIBRARY_BROWSE_ROOT` limited libraries to the one drive
-holding the portable folder.
+Чтобы доработки портативной сборки **не конфликтовали с новыми версиями BookOrbit и оставались рабочими после обновления**, применена модульная схема в [`packaging/mods/`](../mods/):
 
-With this patch and the launcher's runtime drive links (`data\drives`):
+1. **Собственный код и тесты — в отдельных файлах**, которых нет в апстриме:
+   - `server/src/modules/path/portable-windows-drives.ts` (+ `portable-windows-drives.test.ts`) — проверка связей дисков Windows (`data\drives`), листинг/поиск/создание папок через связи верхнего уровня, сохранение канонических реальных путей (`fs.realpath`) и проверка пересечений Windows-путей;
+   - `client/src/features/library/portable-windows-paths.ts` (+ `portable-windows-paths.spec.ts`) — правила разбора и сравнения путей с буквами дисков Windows (`C:/`, `E:\Книги`) для веб-интерфейса;
+   - `server/src/modules/app-info/portable-release-version.ts` и `client/src/components/sidebar/portable-version-ui.ts` — проверка новых выпусков именно портативной сборки (со всеми доработками).
+2. **Точечные привязки по сигнатурам функций/методов (`packaging/mods/helpers.mjs`)**, не зависящие от номеров строк и чужих импортов в начале файла, с обязательной проверкой контрактов (`verify`) после применения.
+3. **Поддержка дополнительных `.patch`-файлов**: если в `packaging/patches/` и `sources.json` добавлен обычный `.patch`, `packaging/lib/app.mjs` применяет его с автоматическим откатом на `git apply --3way` и `-C1`.
+4. **Автоматический сквозной тест на Windows** (`packaging/smoke/smoke-test.mjs`): ни один выпуск не публикуется, пока на новой версии BookOrbit не пройдены проверки добавления папок и книг с другого диска и обновления `Update-BookOrbit.cmd` на месте.
 
-- **Server (`PathPolicyService`, `PathService`, `folder-walk.ts`):** on Windows (`win32`),
-  directory junctions placed directly in `LIBRARY_BROWSE_ROOT` are listed and opened by the
-  folder picker, and their real target roots are accepted by `isWithinBrowseRoot`. Symlinks
-  anywhere deeper in the tree remain refused, and non-Windows platforms behave identically to
-  upstream.
-- **Server (`LibraryService`):** library folder paths are stored as their canonical `realpath`
-  targets (for example `E:\Books` rather than `<app>\data\drives\E\Books`), so moving the
-  portable application folder to another folder or another drive keeps existing libraries
-  working. Folder overlap checks normalize Windows backslashes and resolve drive links during
-  `prescan`.
-- **Web client (`folder-paths.ts`, `folder-picker-rules.ts`, `useLibraryFolderSelection.ts`,
-  `LibraryCreatorFolders.vue`):** normalizes Windows backslashes, preserves drive roots (`C:/`),
-  and accepts pasted Windows drive paths (`E:\Books`) in the manual folder field.
+## Автоматическая выгрузка `app/patches/bookorbit-portable.patch` (AGPL-3.0 + `ADDITIONAL_TERMS.md`)
 
-## Licensing and modified-version notice
-
-Upstream BookOrbit is licensed under GNU AGPL-3.0 with the additional terms in
-`ADDITIONAL_TERMS.md`. Because this build modifies BookOrbit:
-
-1. `LICENSE`, `NOTICE`, and `ADDITIONAL_TERMS.md` are preserved in the root of the archive and
-   in `app\`.
-2. A prominent notice stating that this is an unofficial modified version, together with the
-   modification date and summary of changes, is appended to `ADDITIONAL_TERMS.md` and placed at
-   the top of `README.txt` and `THIRD-PARTY-NOTICES.txt`.
-3. The exact patch file is shipped inside the archive at `app\patches\bookorbit-windows-drives.patch`
-   alongside the upstream tag and commit recorded in `build-info.json`, providing the complete
-   corresponding source for the modified version together with this packaging repository.
+Во время стадии `upstream` скрипт сборки выполняет `git diff HEAD` по модифицированному дереву исходников и сохраняет полный дифф всех изменений (включая добавленные файлы) в `app/patches/bookorbit-portable.patch` внутри архива, фиксируя его SHA-256 в `build-info.json`, `ADDITIONAL_TERMS.md` и `THIRD-PARTY-NOTICES.txt`. Это гарантирует полное соответствие требованиям AGPL-3.0 и `ADDITIONAL_TERMS.md` для любой версии BookOrbit автоматически.
