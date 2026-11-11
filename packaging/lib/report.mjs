@@ -54,11 +54,19 @@ export function renderReport(ctx, report) {
   if (state.smoke) {
     const checks = state.smoke.checks ?? [];
     const failed = checks.filter((check) => !check.ok);
+    // Checks that could not be carried out on the build machine; they say nothing about the package.
+    const skipped = checks.filter((check) => check.skipped);
     out.push('### Smoke test', '');
-    out.push(`${checks.length - failed.length} of ${checks.length} checks passed${state.smoke.seconds ? ` in ${state.smoke.seconds} s` : ''}.`, '');
+    out.push(
+      `${checks.length - failed.length - skipped.length} of ${checks.length - skipped.length} checks passed${skipped.length ? `, ${skipped.length} could not be carried out on this machine` : ''}${state.smoke.seconds ? ` (${state.smoke.seconds} s)` : ''}.`,
+      '',
+    );
     if (state.smoke.environment) out.push(`Environment: ${state.smoke.environment}`, '');
     out.push('| Check | Result | Details |', '| --- | --- | --- |');
-    for (const check of checks) out.push(`| ${check.name} | ${check.ok ? 'ok' : '**FAILED**'} | ${String(check.detail ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').slice(0, 300)} |`);
+    for (const check of checks) {
+      const result = check.skipped ? 'not run' : check.ok ? 'ok' : '**FAILED**';
+      out.push(`| ${check.name} | ${result} | ${String(check.detail ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').slice(0, 300)} |`);
+    }
     out.push('');
     if (state.smoke.error) out.push('```', String(state.smoke.error).slice(0, 4000), '```', '');
   }

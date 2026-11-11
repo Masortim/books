@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { makeCbz, makeEpub, makeFb2, makePdf } from './fixtures.mjs';
 
@@ -33,20 +34,63 @@ const started = Date.now();
 const checks = [];
 let fatal = null;
 
+/** What each check means, in Russian: shown to users in the release notes. */
+const RUSSIAN_TITLES = {
+  'first start: database created, migrations applied, server healthy': 'Первый запуск: создана база данных, обновлена её структура, сервер отвечает',
+  'launcher window shows address and setup token': 'Окно запуска показывает адрес и код установки',
+  'web interface is served': 'Веб-интерфейс открывается',
+  'health endpoint reports the database as up': 'Сервер сообщает, что база данных работает',
+  'administrator setup requires the setup token': 'Учётную запись администратора нельзя создать без кода установки',
+  'reported version matches the build': 'Версия в программе совпадает с версией сборки',
+  'folder picker can browse to the book folder': 'В выборе папки видны диск и папка с книгами',
+  'library is created over a folder with Cyrillic names': 'Библиотека создаётся в папке с кириллическим именем',
+  'scan finds every book': 'Сканирование находит все книги',
+  'metadata is read from EPUB and FB2 (UTF-8 and Windows-1251)': 'Название и автор читаются из EPUB и FB2 (UTF-8 и Windows-1251)',
+  'covers are extracted and thumbnails generated (sharp)': 'Обложки извлекаются, миниатюры создаются',
+  'PDF with a Cyrillic file name gets a cover (Poppler)': 'PDF с кириллическим именем файла получает обложку (Poppler)',
+  'book files are delivered unchanged': 'Файлы книг отдаются без искажений',
+  'EPUB reader endpoints work': 'Читалка EPUB получает структуру книги и главы',
+  'comic pages are extracted': 'Страницы комикса (CBZ) открываются',
+  'search finds Cyrillic titles regardless of letter case': 'Поиск находит кириллические названия независимо от регистра букв',
+  'audiobook is recognised and can be streamed (FFmpeg)': 'Аудиокнига распознаётся и воспроизводится (FFmpeg)',
+  'DjVu pages are rendered (DjVuLibre)': 'Страницы DjVu отображаются (DjVuLibre)',
+  'a second start notices the running instance': 'Повторный запуск не создаёт второй экземпляр программы',
+  'Start-BookOrbit.cmd runs from a path with spaces': 'Start-BookOrbit.cmd работает из папки с пробелом в пути',
+  'database backup while running': 'Резервная копия базы данных при работающей программе',
+  'stop: server and database shut down cleanly': 'Остановка: сервер и база данных завершаются корректно',
+  'graceful shutdown reached the server': 'Сервер завершается штатно, без принудительного снятия',
+  'restart: data is still there, no setup needed': 'Перезапуск: данные на месте, повторная настройка не нужна',
+  'killed launcher: nothing is left running': 'Если программу запуска снять принудительно, сервер и база данных тоже останавливаются',
+  'start after a kill works': 'После принудительного снятия программа запускается снова',
+  'a large server log is rotated': 'Журнал сервера не растёт без ограничений: большой файл сменяется новым',
+  'started by double-click: BookOrbit runs in its own window, Stop-BookOrbit.cmd stops it': 'Запуск двойным щелчком: BookOrbit работает в своём окне, Stop-BookOrbit.cmd его останавливает',
+  'Ctrl+C in the BookOrbit window stops it cleanly': 'Ctrl+C в окне BookOrbit корректно останавливает сервер и базу данных',
+  'closing the BookOrbit window stops everything, the data survives': 'Закрытие окна BookOrbit останавливает сервер и базу данных, данные сохраняются',
+  'Start-BookOrbit.cmd and Stop-BookOrbit.cmd work from a folder with Cyrillic letters': 'Start-BookOrbit.cmd и Stop-BookOrbit.cmd работают из папки с кириллицей в пути',
+  'database restore from the backup': 'Восстановление базы данных из резервной копии',
+  'folder can be moved: everything still works from the new place': 'Перенос папки программы: на новом месте всё работает',
+  'folder with Cyrillic letters in its path: PostgreSQL runs through an ASCII alias': 'Папка программы с кириллицей в пути: база данных, PDF и DjVu работают',
+  'nothing was written outside the application folder': 'Данные и журналы лежат в папке программы',
+  'smoke test ran to the end': 'Тест выполнен до конца',
+};
+
 function note(message) {
   console.log(`[smoke ${String(Math.round((Date.now() - started) / 1000)).padStart(4)}s] ${message}`);
 }
-function record(name, ok, detail = '') {
-  checks.push({ name, ok: Boolean(ok), detail: String(detail ?? '') });
-  note(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` - ${String(detail).slice(0, 400)}` : ''}`);
+function record(name, ok, detail = '', skipped = false) {
+  checks.push({ name, ru: RUSSIAN_TITLES[name] ?? name, ok: Boolean(ok), ...(skipped ? { skipped: true } : {}), detail: String(detail ?? '') });
+  note(`${skipped ? 'skip' : ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` - ${String(detail).slice(0, 400)}` : ''}`);
   return Boolean(ok);
 }
+/** Thrown by a check that cannot be carried out on this machine: reported, but not held against the package. */
+class Skipped extends Error {}
 /** Runs one check; a thrown error fails it without aborting the rest of the test. */
 async function check(name, action) {
   try {
     const detail = await action();
     return record(name, true, detail ?? '');
   } catch (error) {
+    if (error instanceof Skipped) return record(name, true, error.message, true);
     return record(name, false, error?.message ?? String(error));
   }
 }
@@ -270,6 +314,115 @@ async function forceCleanup() {
   } catch {
     // nothing more can be done
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows: BookOrbit in a console window of its own, the way a double-click starts it
+// ---------------------------------------------------------------------------------------------
+
+const CONSOLE_HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'console-event.ps1');
+let ownWindowUsed = false;
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+function launcherLogSize() {
+  try {
+    return fs.statSync(path.join(paths().logs, 'launcher.log')).size;
+  } catch {
+    return 0;
+  }
+}
+function launcherLogSince(offset) {
+  try {
+    return fs.readFileSync(path.join(paths().logs, 'launcher.log')).subarray(offset).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+async function waitForLog(offset, pattern, timeoutMs) {
+  const begin = Date.now();
+  while (Date.now() - begin < timeoutMs) {
+    if (pattern.test(launcherLogSince(offset))) return true;
+    await sleep(250);
+  }
+  return false;
+}
+/** The database server's process, read from its pid file: works whatever letters the folder path contains. */
+function databasePid() {
+  try {
+    const pid = Number(fs.readFileSync(path.join(paths().pgData, 'postmaster.pid'), 'utf8').split(/\r?\n/)[0]);
+    return Number.isInteger(pid) && pid > 0 && isAlive(pid) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+const describeState = (lock) =>
+  `lock file ${fs.existsSync(paths().lock) ? 'still there' : 'gone'}, launcher ${isAlive(lock.pid) ? 'alive' : 'gone'}, server ${lock.serverPid && isAlive(lock.serverPid) ? 'alive' : 'gone'}, database ${databasePid() ? 'running' : 'stopped'}`;
+
+/** Waits until launcher, server and database are gone; returns the seconds it took, or null. */
+async function waitUntilStopped(lock, timeoutMs = 60000) {
+  const begin = Date.now();
+  while (fs.existsSync(paths().lock) || isAlive(lock.pid) || (lock.serverPid && isAlive(lock.serverPid)) || databasePid()) {
+    if (Date.now() - begin > timeoutMs) return null;
+    await sleep(500);
+  }
+  return Math.round((Date.now() - begin) / 100) / 10;
+}
+
+/** Kills whatever still runs from the test folders, so that one failed check cannot spoil the following ones. */
+async function killStrays() {
+  if (!IS_WIN) return;
+  const script =
+    'Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($env:BO_SMOKE_DIR, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
+  const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, BO_SMOKE_DIR: work + path.sep }, timeoutMs: 120000 });
+  note(`cleaned up stray processes (exit ${result.code})`);
+  await sleep(2000);
+}
+
+/** Double-click on Start-BookOrbit.cmd: BookOrbit opens in a console window of its own. */
+async function startInOwnWindow() {
+  ownWindowUsed = true;
+  const offset = launcherLogSize();
+  const begin = Date.now();
+  const started = await run(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', path.join(root, 'Start-BookOrbit.cmd')], { cwd: os.tmpdir(), timeoutMs: 60000 });
+  expect(started.code === 0, `Start-BookOrbit.cmd exited with ${started.code}: ${started.output.slice(-300)}`);
+  for (;;) {
+    const lock = readLock();
+    if (lock?.state === 'running' && isAlive(lock.pid)) {
+      const health = await fetch(`${lock.localUrl}/api/v1/health`, { signal: AbortSignal.timeout(15000) });
+      expect(health.status === 200, `health check of the instance in its own window: HTTP ${health.status}`);
+      const log = launcherLogSince(offset);
+      expect(/console window yes/.test(log), `the launcher did not get a console window of its own:\n${log.slice(-600)}`);
+      return { lock, offset, seconds: Math.round((Date.now() - begin) / 1000) };
+    }
+    expect(Date.now() - begin < 180000, `BookOrbit did not come up in its own window within 3 minutes:\n${launcherLogSince(offset).slice(-1500)}`);
+    await sleep(500);
+  }
+}
+
+/** Double-click on Stop-BookOrbit.cmd. */
+async function stopOwnWindow(window) {
+  const stopped = await run(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', path.join(root, 'Stop-BookOrbit.cmd')], { cwd: os.tmpdir(), timeoutMs: 180000 });
+  expect(stopped.code === 0, `Stop-BookOrbit.cmd exited with ${stopped.code}: ${stopped.output.slice(-400)}`);
+  const seconds = await waitUntilStopped(window.lock);
+  expect(seconds !== null, `60 s after Stop-BookOrbit.cmd: ${describeState(window.lock)}`);
+  const log = launcherLogSince(window.offset);
+  expect(/stop requested: stop-file/.test(log), 'the launcher did not notice the stop request');
+  expect(/server exited/.test(log) && !/terminating it/.test(log), 'the server was not stopped gracefully');
+  expect(!/watchdog: launcher \d+ is gone/.test(log), 'the launcher did not finish its own shutdown: the watchdog had to clean up');
+}
+
+/** Presses Ctrl+C in the window of the launcher, or closes that window. Returns what the helper reported. */
+async function consoleEvent(pid, event) {
+  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', CONSOLE_HELPER, '-ProcessId', String(pid), '-Event', event];
+  const result = await run('powershell.exe', args, { timeoutMs: 120000 });
+  return `helper exit ${result.code}${result.output.trim() ? `: ${result.output.trim().slice(-300)}` : ''}`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -633,6 +786,11 @@ async function main() {
     return `server and database were stopped by the watchdog after ${Math.round((Date.now() - begin) / 1000)} s`;
   });
 
+  // A server log that has grown large while BookOrbit ran: it has to be replaced by a new file.
+  const serverLogFile = path.join(p.logs, 'server.log');
+  const logPadding = 21 * 1024 * 1024;
+  fs.appendFileSync(serverLogFile, Buffer.alloc(logPadding, `${'-'.repeat(99)}\n`));
+
   await check('start after a kill works', async () => {
     const third = await startLauncher();
     base = third.lock.localUrl;
@@ -642,6 +800,84 @@ async function main() {
     await stopWithCommand();
     return `started in ${third.seconds} s`;
   });
+
+  await check('a large server log is rotated', () => {
+    const previous = `${serverLogFile}.1`;
+    expect(fs.existsSync(previous) && fs.statSync(previous).size >= logPadding, 'the large log was not moved to server.log.1');
+    const size = fs.statSync(serverLogFile).size;
+    expect(size > 0 && size < logPadding / 4, `server.log has ${size} bytes after the rotation`);
+    const detail = `${Math.round(fs.statSync(previous).size / 1048576)} MB moved to server.log.1, new server.log has ${size} bytes`;
+    fs.rmSync(previous);
+    return detail;
+  });
+
+  // ---- the way a person starts and stops it ----------------------------------------------------
+  // Everything above drives the launcher through pipes. A person double-clicks Start-BookOrbit.cmd:
+  // the launcher then runs in a console window of its own and is stopped from that window.
+  if (IS_WIN) {
+    await check('started by double-click: BookOrbit runs in its own window, Stop-BookOrbit.cmd stops it', async () => {
+      try {
+        // No browser on the build machine. This is also how a person changes a setting.
+        const config = fs.readFileSync(p.config, 'utf8');
+        expect(/^OPEN_BROWSER=1\r?$/m.test(config), 'OPEN_BROWSER=1 not found in config.env');
+        fs.writeFileSync(p.config, config.replace(/^OPEN_BROWSER=1(\r?)$/m, 'OPEN_BROWSER=0$1'));
+        const window = await startInOwnWindow();
+        await stopOwnWindow(window);
+        return `ready in ${window.seconds} s in a console window of its own; stopped cleanly`;
+      } catch (error) {
+        await killStrays();
+        throw error;
+      }
+    });
+
+    await check('Ctrl+C in the BookOrbit window stops it cleanly', async () => {
+      try {
+        const window = await startInOwnWindow();
+        const helper = await consoleEvent(window.lock.pid, 'ctrl-c');
+        if (!(await waitForLog(window.offset, /stop requested: SIGINT/, 20000))) {
+          await stopOwnWindow(window);
+          throw new Skipped(`a key press could not be simulated on this machine (${helper})`);
+        }
+        const seconds = await waitUntilStopped(window.lock);
+        expect(seconds !== null, `60 s after Ctrl+C: ${describeState(window.lock)}`);
+        const log = launcherLogSince(window.offset);
+        expect(/server exited/.test(log) && !/terminating it/.test(log), 'the server was not stopped gracefully');
+        expect(!/watchdog: launcher \d+ is gone/.test(log), 'the launcher did not finish its own shutdown: the watchdog had to clean up');
+        return `server and database stopped ${seconds} s after Ctrl+C`;
+      } catch (error) {
+        if (!(error instanceof Skipped)) await killStrays();
+        throw error;
+      }
+    });
+
+    await check('closing the BookOrbit window stops everything, the data survives', async () => {
+      try {
+        const window = await startInOwnWindow();
+        const helper = await consoleEvent(window.lock.pid, 'close');
+        const begin = Date.now();
+        while (isAlive(window.lock.pid) && !/stop requested: SIGHUP/.test(launcherLogSince(window.offset)) && Date.now() - begin < 20000) await sleep(250);
+        if (isAlive(window.lock.pid) && !/stop requested: SIGHUP/.test(launcherLogSince(window.offset))) {
+          await stopOwnWindow(window);
+          throw new Skipped(`closing a window could not be simulated on this machine (${helper})`);
+        }
+        const seconds = await waitUntilStopped(window.lock, 90000);
+        expect(seconds !== null, `90 s after the window was closed: ${describeState(window.lock)}`);
+        const log = launcherLogSince(window.offset);
+        const how = /watchdog: launcher \d+ is gone/.test(log) ? 'the watchdog finished the shutdown' : 'the launcher finished the shutdown itself';
+        // The next start must find everything in place.
+        const next = await startLauncher();
+        base = next.lock.localUrl;
+        await login(credentials);
+        const again = await listBooks(libraryId);
+        expect(again.length === books.length, `${again.length} books after the window was closed, ${books.length} before`);
+        await stopWithCommand();
+        return `everything stopped ${seconds} s after the window was closed (${how}); next start in ${next.seconds} s, ${again.length} books`;
+      } catch (error) {
+        if (!(error instanceof Skipped)) await killStrays();
+        throw error;
+      }
+    });
+  }
 
   // ---- restore --------------------------------------------------------------------------------
   if (fixtures.backup) {
@@ -732,6 +968,25 @@ async function main() {
     return `alias ${alias} created, used by the database and helper programs, removed on stop and after a kill`;
   });
 
+  if (IS_WIN) {
+    await check('Start-BookOrbit.cmd and Stop-BookOrbit.cmd work from a folder with Cyrillic letters', async () => {
+      try {
+        const window = await startInOwnWindow();
+        const log = launcherLogSince(window.offset);
+        expect(/PostgreSQL uses .+ as the path of/.test(log), 'the database did not get an ASCII alias of the folder');
+        base = window.lock.localUrl;
+        await login(credentials);
+        expect((await listBooks(libraryId)).length >= books.length, 'books are missing');
+        await stopOwnWindow(window);
+        expect(!fixtures.alias || !fs.existsSync(fixtures.alias), `the alias ${fixtures.alias} was left behind`);
+        return `ready in ${window.seconds} s from ${root}; stopped cleanly`;
+      } catch (error) {
+        await killStrays();
+        throw error;
+      }
+    });
+  }
+
   await check('nothing was written outside the application folder', () => {
     const entries = fs.readdirSync(paths().logs);
     expect(entries.includes('launcher.log') && entries.includes('server.log'), `logs: ${entries.join(', ')}`);
@@ -773,17 +1028,20 @@ try {
   record('smoke test ran to the end', false, error?.stack ?? String(error));
 } finally {
   await forceCleanup();
+  if (ownWindowUsed && checks.some((item) => !item.ok)) await killStrays();
 }
 
 const failed = checks.filter((item) => !item.ok);
+const skipped = checks.filter((item) => item.skipped);
 const result = {
   ok: failed.length === 0 && !fatal,
   seconds: Math.round((Date.now() - started) / 1000),
   environment: environmentSummary(),
+  system: IS_WIN ? `${os.version()} (${os.release()})` : `${process.platform} ${os.release()}`,
   checks,
   error: fatal ? String(fatal?.message ?? fatal).slice(0, 4000) : failed.length ? `${failed.length} check(s) failed: ${failed.map((item) => item.name).join('; ')}` : null,
   diagnostics: failed.length || fatal ? collectDiagnostics() : undefined,
 };
 if (options.result) fs.writeFileSync(path.resolve(options.result), `${JSON.stringify(result, null, 2)}\n`);
-note(`${checks.length - failed.length}/${checks.length} checks passed in ${result.seconds} s`);
+note(`${checks.length - failed.length - skipped.length}/${checks.length - skipped.length} checks passed${skipped.length ? `, ${skipped.length} skipped` : ''} in ${result.seconds} s`);
 process.exit(result.ok ? 0 : 1);

@@ -498,6 +498,54 @@ function rotateLog(file, maxBytes, keep = 3) {
   }
 }
 
+/**
+ * The server's log file. It is rotated while BookOrbit runs, so that a server that stays up for
+ * months cannot fill the disk. Losing log lines must never stop BookOrbit: errors are only noted.
+ */
+function openServerLog(limitBytes = 20 * 1024 * 1024) {
+  let fd = null;
+  let written = 0;
+  let threshold = limitBytes;
+  let rotationTried = false;
+  let closed = false;
+  let lastErrorAt = 0;
+  return {
+    write(chunk) {
+      if (closed) return;
+      try {
+        if (fd === null) {
+          fd = fs.openSync(FILE.serverLog, 'a');
+          written = fs.fstatSync(fd).size;
+          // Still large after a rotation attempt: the file could not be renamed. Try again later.
+          threshold = rotationTried && written > limitBytes ? written + limitBytes : limitBytes;
+          rotationTried = false;
+        }
+        fs.writeSync(fd, chunk);
+        written += chunk.length;
+        if (written > threshold) {
+          fs.closeSync(fd);
+          fd = null; // the next write opens the new file
+          rotationTried = true;
+          rotateLog(FILE.serverLog, 0);
+        }
+      } catch (error) {
+        if (Date.now() - lastErrorAt > 60000) logLine(`server log error: ${error?.message ?? error}`);
+        lastErrorAt = Date.now();
+      }
+    },
+    close() {
+      closed = true;
+      if (fd === null) return;
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // nothing to do
+      }
+      fd = null;
+    },
+  };
+}
+
 // --- Windows code page -------------------------------------------------------------------------
 
 let cachedCodePage;
@@ -713,12 +761,11 @@ function buildServerEnv(config, pgPort) {
 const isPlainAscii = (text) => /^[\x20-\x7e]*$/.test(text);
 let pgRootCache = null;
 
-function aliasLocation() {
+/** Places where a link with a plain name can live: writable by everyone and ASCII on every Windows. */
+function aliasCandidates() {
   const bases = IS_WIN ? [process.env.PUBLIC, process.env.ProgramData] : ['/tmp'];
-  const base = bases.find((candidate) => candidate && isPlainAscii(candidate) && fs.existsSync(candidate));
-  if (!base) return null;
   const id = crypto.createHash('sha1').update(IS_WIN ? ROOT.toLowerCase() : ROOT).digest('hex').slice(0, 12);
-  return path.join(base, 'BookOrbitPortable', id);
+  return bases.filter((base) => base && isPlainAscii(base) && fs.existsSync(base)).map((base) => path.join(base, 'BookOrbitPortable', id));
 }
 
 function sameDirectory(a, b) {
@@ -750,9 +797,8 @@ function pgRoot() {
     pgRootCache = ROOT;
     return ROOT;
   }
-  const link = aliasLocation();
-  let failure = 'no suitable place for the link';
-  if (link) {
+  const failures = [];
+  for (const link of aliasCandidates()) {
     try {
       if (!sameDirectory(link, ROOT)) {
         fs.mkdirSync(path.dirname(link), { recursive: true });
@@ -763,20 +809,18 @@ function pgRoot() {
           // nothing there
         }
         if (existing?.isSymbolicLink()) removeLink(link);
-        else if (existing) throw new Error(`${link} exists and is not a link`);
+        else if (existing) throw new Error('exists and is not a link');
         fs.symlinkSync(ROOT, link, IS_WIN ? 'junction' : 'dir');
       }
-      if (sameDirectory(link, ROOT)) {
-        logLine(`PostgreSQL uses ${link} as the path of ${ROOT}`);
-        pgRootCache = link;
-        return link;
-      }
-      failure = 'the link does not lead to the application folder';
+      if (!sameDirectory(link, ROOT)) throw new Error('the link does not lead to the application folder');
+      logLine(`PostgreSQL uses ${link} as the path of ${ROOT}`);
+      pgRootCache = link;
+      return link;
     } catch (error) {
-      failure = String(error?.message ?? error);
+      failures.push(`${link}: ${error?.message ?? error}`);
     }
   }
-  throw new LauncherError(t('pathAliasFailed', ROOT), { detail: failure });
+  throw new LauncherError(t('pathAliasFailed', ROOT), { detail: failures.join('\n') || 'no suitable place for the link' });
 }
 
 /** Removes the alias once neither a launcher nor the database uses the folder any more. */
@@ -1183,6 +1227,7 @@ async function startMain(options) {
     await pauseBeforeClosing(options);
     return 0;
   }
+  logLine(`launcher ${process.pid} started: console window ${process.stdout.isTTY ? 'yes' : 'no'}, arguments: ${process.argv.slice(2).join(' ') || 'none'}`);
 
   // From here on this process owns the folder: every exit path has to release the lock.
   try {
@@ -1199,7 +1244,6 @@ async function startMain(options) {
   fs.rmSync(FILE.stopRequest, { force: true });
   emptyTempFolder();
   rotateLog(FILE.launcherLog, 5 * 1024 * 1024);
-  rotateLog(FILE.serverLog, 20 * 1024 * 1024);
 
   const state = { stopping: false, server: null, serverExited: false, serverLog: null, pgStarted: false, exitCode: 0 };
   let resolveStop;
@@ -1237,7 +1281,7 @@ async function startMain(options) {
         await Promise.race([exited, sleep(5000)]);
       }
     }
-    if (state.serverLog) await new Promise((resolve) => state.serverLog.end(resolve));
+    state.serverLog?.close();
     if (state.pgStarted) await stopPostgres(config);
     removeLock();
     say(t('stopped'));
@@ -1269,8 +1313,7 @@ async function startMain(options) {
 
     // --- server ---
     sayPart(`${t('stepServer')} `);
-    const serverLog = fs.createWriteStream(FILE.serverLog, { flags: 'a' });
-    serverLog.on('error', (error) => logLine(`server log error: ${error?.message ?? error}`));
+    const serverLog = openServerLog();
     state.serverLog = serverLog;
     serverLog.write(`\n===== ${new Date().toISOString()} launcher start =====\n`);
     const server = spawn(process.execPath, ['--max-old-space-size=2048', '--require', FILE.preload, path.join('dist', 'main.js')], {
@@ -1281,7 +1324,7 @@ async function startMain(options) {
     });
     state.server = server;
     const forward = (chunk) => {
-      if (!serverLog.writableEnded) serverLog.write(chunk);
+      serverLog.write(chunk);
       if (options.verbose) process.stdout.write(chunk);
     };
     server.stdout.on('data', forward);

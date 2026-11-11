@@ -99,3 +99,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node packaging/release.mjs
+
+      # Pull requests publish nothing; this shows the release notes in the run summary and makes
+      # sure the release step will have everything it needs after the merge.
+      - name: Preview the release notes
+        if: success() && !((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish))
+        run: node packaging/release.mjs --dry-run
