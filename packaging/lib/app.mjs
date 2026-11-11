@@ -86,12 +86,22 @@ function buildEnvironment(ctx, toolchain) {
   return env;
 }
 
+// eslint-disable-next-line no-control-regex
+const NON_ASCII = /[^\x20-\x7e]/;
+
 /** Removes files that only matter to developers. Nothing here is loaded when the server runs. */
 function prune(root, { patterns }) {
   let removedFiles = 0;
   let removedBytes = 0;
   const directories = [];
   for (const entry of walk(root)) {
+    // Some packages ship test fixtures with names like "snow \u2603". Not every unzip tool can
+    // extract such names, and nothing needs them: the archive stays plain ASCII.
+    if (NON_ASCII.test(entry.name) && /(^|[\\/])(test|tests|__tests__|fixtures)([\\/]|$)/i.test(entry.rel)) {
+      directories.push(entry.full);
+      removedFiles++;
+      continue;
+    }
     if (entry.stat.isSymbolicLink()) {
       // pnpm links workspace projects next to real packages; a portable folder must not point outside itself.
       try {

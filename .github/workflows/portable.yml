@@ -42,7 +42,6 @@ jobs:
       BO_BUILD_NUMBER: ${{ github.run_number }}
       BO_UPSTREAM_REF: ${{ inputs.upstream_ref }}
       BO_REPORT_VERBOSE: '1' # TEMP(dev)
-      BO_PROBE_PG: '18.6-1,18.6-2,18.5-1,18.5-2,18.4-1,18.4-2,18.3-1,18.3-2,18.2-1' # TEMP(dev)
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

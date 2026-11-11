@@ -106,7 +106,7 @@ export function isApiSetDll(name) {
 /** DLLs present in every supported Windows (10/11, Server 2016+). Lower-case, without ".dll". */
 const WINDOWS_DLLS = new Set(
   `advapi32 authz avicap32 avifil32 avrt bcrypt bcryptprimitives cabinet cfgmgr32 combase comctl32 comdlg32 credui crypt32 cryptbase
-   cryptsp d2d1 d3d10 d3d11 d3d12 d3d9 dbgeng dbghelp dcomp dhcpcsvc dnsapi dsound dwmapi dwrite dxgi dxva2 evr fwpuclnt gdi32 gdiplus
+   cryptsp d2d1 d3d10 d3d11 d3d12 d3d9 d3dcompiler_47 dbgeng dbghelp dcomp dhcpcsvc dnsapi dsound dwmapi dwrite dxgi dxva2 evr fwpuclnt gdi32 gdiplus
    glu32 hid imagehlp imm32 iphlpapi kernel32 kernelbase ksuser mf mfplat mfreadwrite mfuuid mpr mscoree msacm32 msi msimg32 msvcrt
    msvfw32 mswsock ncrypt netapi32 normaliz nsi ntdll odbc32 ole32 oleacc oleaut32 opengl32 pdh powrprof profapi propsys psapi rpcrt4
    rstrtmgr samcli secur32 sechost setupapi shcore shell32 shlwapi sspicli ucrtbase urlmon user32 userenv usp10 uxtheme version

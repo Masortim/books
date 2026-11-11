@@ -99,6 +99,8 @@ export async function verifyBundle(ctx, bundle) {
   const peFiles = [];
   for (const entry of walk(dir)) {
     if (entry.stat.isSymbolicLink()) problems.push(`link inside the bundle: ${entry.rel}`);
+    // eslint-disable-next-line no-control-regex
+    if (/[^\x20-\x7e]/.test(entry.name)) problems.push(`file name is not plain ASCII (some unzip tools cannot extract it): ${entry.rel}`);
     const rel = `${bundle.folder}/${entry.rel.split(path.sep).join('/')}`;
     if (rel.length > longest.length) longest = rel;
     if (entry.stat.isFile() && /\.(exe|dll|node|pyd)$/i.test(entry.name)) peFiles.push(entry);

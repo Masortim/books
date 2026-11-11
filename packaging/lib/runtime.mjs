@@ -192,18 +192,6 @@ async function buildPgvector(ctx, msvc, pgRoot, licensesDir) {
 
 async function addPostgres(ctx, msvc, vcRedistDir, out, licensesDir) {
   const { postgresql, pgvector } = ctx.sources;
-  if (process.env.BO_PROBE_PG) {
-    // Diagnostic: which PostgreSQL builds does the download server offer?
-    for (const candidate of process.env.BO_PROBE_PG.split(',').map((value) => value.trim()).filter(Boolean)) {
-      const url = `https://get.enterprisedb.com/postgresql/postgresql-${candidate}-windows-x64-binaries.zip`;
-      try {
-        const response = await fetch(url, { method: 'HEAD', redirect: 'follow' });
-        log(`probe PostgreSQL ${candidate}: HTTP ${response.status}, ${response.headers.get('content-length') ?? '?'} bytes`);
-      } catch (error) {
-        log(`probe PostgreSQL ${candidate}: ${error?.message ?? error}`);
-      }
-    }
-  }
   const archive = path.join(ctx.paths.downloads, path.basename(new URL(postgresql.url).pathname));
   const fetched = await download(postgresql.url, archive, { sha256: postgresql.sha256 });
   if (!fetched.pinned) warn(`PostgreSQL archive is not pinned. Add "sha256": "${fetched.sha256}" to the postgresql entry of packaging/sources.json.`);
