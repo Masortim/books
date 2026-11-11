@@ -5,7 +5,7 @@ name: Portable Windows build
 
 on:
   push:
-    branches: [main, 'arena/ddae8f99-books'] # TEMP(dev): second entry is removed before merging
+    branches: [main]
     paths:
       - 'packaging/**'
       - '.github/workflows/portable.yml'
@@ -41,7 +41,6 @@ jobs:
     env:
       BO_BUILD_NUMBER: ${{ github.run_number }}
       BO_UPSTREAM_REF: ${{ inputs.upstream_ref }}
-      BO_REPORT_VERBOSE: '1' # TEMP(dev)
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,7 +60,6 @@ jobs:
             portable-v1-
 
       - name: Build, verify and smoke-test the package
-        continue-on-error: true # TEMP(dev)
         run: node packaging/build.mjs
 
       - name: Publish the build report
@@ -100,12 +98,4 @@ jobs:
         if: success() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish))
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node packaging/release.mjs
-
-      - name: Rehearse the release as a draft # TEMP(dev)
-        if: github.ref != 'refs/heads/main'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BO_RELEASE_DRAFT: '1'
         run: node packaging/release.mjs
