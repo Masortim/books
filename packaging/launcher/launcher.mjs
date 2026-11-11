@@ -92,12 +92,10 @@ const MESSAGES = {
     statusRunning: (u) => `BookOrbit запущен: ${u}`,
     portBusy: (p, f) =>
       `Порт ${p} уже занят другой программой.\nУкажите другой порт в строке PORT= файла\n  ${f}\nи запустите BookOrbit снова.`,
-    pathNotAnsi: (p, cp) =>
-      `Путь к папке программы содержит символы, которые не поддерживает системная кодировка Windows (cp${cp}):\n  ${p}\n` +
-      'Встроенная база данных PostgreSQL не сможет работать из такой папки.\n' +
-      'Переместите папку программы в путь из латинских букв и цифр, например C:\\BookOrbit, и запустите снова.',
-    pathNonAscii:
-      'Внимание: путь к папке программы содержит нелатинские символы. Если база данных не запустится,\nпереместите папку в путь из латинских букв, например C:\\BookOrbit.',
+    pathAliasFailed: (p) =>
+      `Путь к папке программы содержит нелатинские символы:\n  ${p}\n` +
+      'Для такой папки BookOrbit создаёт служебную ссылку с латинским именем, но сейчас это не удалось.\n' +
+      'Переместите папку программы на локальный диск в путь из латинских букв и цифр, например C:\\BookOrbit.',
     notWritable: (p) => `Нет прав на запись в папку:\n  ${p}\nПереместите программу в папку, доступную для записи (не в Program Files).`,
     missingFile: (p) => `Не найден файл:\n  ${p}\nПохоже, архив распакован не полностью. Распакуйте его заново целиком.`,
     pgMajorMismatch: (have, need) =>
@@ -161,12 +159,10 @@ const MESSAGES = {
     stopTimeout: 'Timed out waiting for BookOrbit to stop. Close its window manually.',
     statusRunning: (u) => `BookOrbit is running: ${u}`,
     portBusy: (p, f) => `Port ${p} is already used by another program.\nSet another port in the PORT= line of\n  ${f}\nand start BookOrbit again.`,
-    pathNotAnsi: (p, cp) =>
-      `The application folder path contains characters outside the Windows system code page (cp${cp}):\n  ${p}\n` +
-      'The bundled PostgreSQL database cannot run from such a folder.\n' +
-      'Move the application folder to a path made of Latin letters and digits, for example C:\\BookOrbit.',
-    pathNonAscii:
-      'Warning: the application folder path contains non-Latin characters. If the database fails to start,\nmove the folder to a path made of Latin letters, for example C:\\BookOrbit.',
+    pathAliasFailed: (p) =>
+      `The application folder path contains non-Latin characters:\n  ${p}\n` +
+      'For such a folder BookOrbit creates a helper link with a plain name, but that failed.\n' +
+      'Move the application folder to a local disk, to a path made of Latin letters and digits, for example C:\\BookOrbit.',
     notWritable: (p) => `Cannot write to the folder:\n  ${p}\nMove the application to a writable folder (not Program Files).`,
     missingFile: (p) => `File not found:\n  ${p}\nThe archive seems to be extracted only partially. Extract all of it again.`,
     pgMajorMismatch: (have, need) =>
@@ -383,14 +379,21 @@ function httpGetJson(url, timeoutMs = 3000) {
  *
  * `discardOutput` is for programs that leave a long-running process behind (pg_ctl start):
  * on Windows that process inherits the output pipes, and anyone waiting for them to close waits forever.
+ * `stdoutFile` / `stdinFile` connect the program's standard output / input to a file. Node.js opens
+ * these files itself, so their names may contain any characters.
  */
-function runCaptured(command, args, { env, cwd = ROOT, timeoutMs = 120000, discardOutput = false } = {}) {
+function runCaptured(command, args, { env, cwd = ROOT, timeoutMs = 120000, discardOutput = false, stdoutFile = null, stdinFile = null } = {}) {
   return new Promise((resolve) => {
     let output = '';
     let settled = false;
     let child;
     try {
-      child = spawn(command, args, { cwd, env: env ?? process.env, windowsHide: true, stdio: discardOutput ? 'ignore' : ['ignore', 'pipe', 'pipe'] });
+      child = spawn(command, args, {
+        cwd,
+        env: env ?? process.env,
+        windowsHide: true,
+        stdio: discardOutput ? 'ignore' : [stdinFile ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      });
     } catch (error) {
       resolve({ code: -1, output: String(error?.message ?? error) });
       return;
@@ -400,21 +403,45 @@ function runCaptured(command, args, { env, cwd = ROOT, timeoutMs = 120000, disca
       output += `\n[launcher] timed out after ${timeoutMs} ms`;
       child.kill();
     }, timeoutMs);
-    const finish = (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (drainTimer) clearTimeout(drainTimer);
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      resolve({ code, output });
-    };
     const collect = (chunk) => {
       output += chunk.toString('utf8');
       if (output.length > 200000) output = output.slice(-100000);
     };
-    child.stdout?.on('data', collect);
+    let fileWritten = Promise.resolve();
+    if (stdoutFile) {
+      const target = fs.createWriteStream(stdoutFile);
+      fileWritten = new Promise((done) => {
+        target.once('close', done);
+        target.once('error', (error) => {
+          output += `\n${error?.message ?? error}`;
+          child.kill();
+          done();
+        });
+      });
+      child.stdout.pipe(target);
+    } else {
+      child.stdout?.on('data', collect);
+    }
     child.stderr?.on('data', collect);
+    if (stdinFile) {
+      const source = fs.createReadStream(stdinFile);
+      source.once('error', (error) => {
+        output += `\n${error?.message ?? error}`;
+        child.kill();
+      });
+      child.stdin.once('error', () => {}); // the program may exit before reading everything
+      source.pipe(child.stdin);
+    }
+    const finish = async (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (drainTimer) clearTimeout(drainTimer);
+      if (!stdoutFile) child.stdout?.destroy();
+      child.stderr?.destroy();
+      await fileWritten;
+      resolve({ code, output });
+    };
     child.once('error', (error) => {
       output += String(error?.message ?? error);
       finish(-1);
@@ -422,7 +449,7 @@ function runCaptured(command, args, { env, cwd = ROOT, timeoutMs = 120000, disca
     const exitCode = (code, signal) => code ?? (signal ? -2 : -1);
     // The program has ended; give its last output a moment to arrive, but do not depend on the pipes closing.
     child.once('exit', (code, signal) => {
-      drainTimer = setTimeout(() => finish(exitCode(code, signal)), 2000);
+      drainTimer = setTimeout(() => finish(exitCode(code, signal)), stdoutFile ? 30000 : 2000);
     });
     child.once('close', (code, signal) => finish(exitCode(code, signal)));
   });
@@ -509,39 +536,6 @@ function codePageLabel(codePage) {
   };
   return labels[codePage] ?? null;
 }
-/**
- * PostgreSQL's Windows programs use the "ANSI" file APIs, so every character of their paths has to
- * exist in the system code page. Returns true, false, or null when that cannot be determined.
- */
-export function isRepresentableInCodePage(text, codePage) {
-  // eslint-disable-next-line no-control-regex
-  if (/^[\x00-\x7f]*$/.test(text)) return true;
-  if (codePage === 65001) return true;
-  const label = codePageLabel(codePage);
-  if (!label) return null;
-  let decoder;
-  try {
-    decoder = new TextDecoder(label);
-  } catch {
-    return null;
-  }
-  const known = new Set();
-  const multiByte = [932, 936, 949, 950].includes(codePage);
-  for (let lead = 0x80; lead <= 0xff; lead++) {
-    const single = decoder.decode(Uint8Array.of(lead));
-    if (single.length === 1 && single !== '\uFFFD') known.add(single);
-    if (!multiByte) continue;
-    for (let trail = 0x30; trail <= 0xfe; trail++) {
-      const pair = decoder.decode(Uint8Array.of(lead, trail));
-      if ([...pair].length === 1 && pair !== '\uFFFD') known.add(pair);
-    }
-  }
-  for (const char of text) {
-    if (char.codePointAt(0) >= 0x80 && !known.has(char)) return false;
-  }
-  return true;
-}
-
 // ---------------------------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------------------------
@@ -697,10 +691,12 @@ function buildServerEnv(config, pgPort) {
   if (tools.ffprobe && !config.values.has('FFPROBE_PATH')) env.FFPROBE_PATH = tools.ffprobe;
   const koreaderPlugin = path.join(DIR.app, 'koreader-plugin', 'bookorbit.koplugin');
   if (fs.existsSync(koreaderPlugin) && !config.values.has('KOREADER_PLUGIN_PATH')) env.KOREADER_PLUGIN_PATH = koreaderPlugin;
-  // Keep temporary files inside the portable folder.
-  env.TEMP = DIR.tmp;
-  env.TMP = DIR.tmp;
-  env.TMPDIR = DIR.tmp;
+  // Temporary files stay inside the portable folder. The path goes through the ASCII alias (when
+  // there is one) because the DjVu and PDF helper programs are handed file names from this folder.
+  const temp = path.join(pgRoot(), 'data', 'tmp');
+  env.TEMP = temp;
+  env.TMP = temp;
+  env.TMPDIR = temp;
   return env;
 }
 
@@ -708,7 +704,99 @@ function buildServerEnv(config, pgPort) {
 // PostgreSQL
 // ---------------------------------------------------------------------------------------------
 
-const pgTool = (name) => path.join(DIR.pgBin, `${name}${EXE}`);
+// PostgreSQL's Windows programs use the legacy "ANSI" file functions and paste their own paths into
+// SQL while a database is created; a path with non-ASCII characters breaks both. For a folder with
+// such a path PostgreSQL is run through a directory junction that has a plain name. The junction
+// exists only while BookOrbit runs.
+
+// eslint-disable-next-line no-control-regex
+const isPlainAscii = (text) => /^[\x20-\x7e]*$/.test(text);
+let pgRootCache = null;
+
+function aliasLocation() {
+  const bases = IS_WIN ? [process.env.PUBLIC, process.env.ProgramData] : ['/tmp'];
+  const base = bases.find((candidate) => candidate && isPlainAscii(candidate) && fs.existsSync(candidate));
+  if (!base) return null;
+  const id = crypto.createHash('sha1').update(IS_WIN ? ROOT.toLowerCase() : ROOT).digest('hex').slice(0, 12);
+  return path.join(base, 'BookOrbitPortable', id);
+}
+
+function sameDirectory(a, b) {
+  try {
+    const left = fs.realpathSync.native(a);
+    const right = fs.realpathSync.native(b);
+    return IS_WIN ? left.toLowerCase() === right.toLowerCase() : left === right;
+  } catch {
+    return false;
+  }
+}
+
+function removeLink(link) {
+  try {
+    fs.unlinkSync(link);
+  } catch {
+    try {
+      fs.rmdirSync(link); // a junction: removes the link, never the folder it leads to
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/** The application folder as PostgreSQL sees it: the folder itself, or an ASCII alias of it. */
+function pgRoot() {
+  if (pgRootCache) return pgRootCache;
+  if (isPlainAscii(ROOT)) {
+    pgRootCache = ROOT;
+    return ROOT;
+  }
+  const link = aliasLocation();
+  let failure = 'no suitable place for the link';
+  if (link) {
+    try {
+      if (!sameDirectory(link, ROOT)) {
+        fs.mkdirSync(path.dirname(link), { recursive: true });
+        let existing = null;
+        try {
+          existing = fs.lstatSync(link);
+        } catch {
+          // nothing there
+        }
+        if (existing?.isSymbolicLink()) removeLink(link);
+        else if (existing) throw new Error(`${link} exists and is not a link`);
+        fs.symlinkSync(ROOT, link, IS_WIN ? 'junction' : 'dir');
+      }
+      if (sameDirectory(link, ROOT)) {
+        logLine(`PostgreSQL uses ${link} as the path of ${ROOT}`);
+        pgRootCache = link;
+        return link;
+      }
+      failure = 'the link does not lead to the application folder';
+    } catch (error) {
+      failure = String(error?.message ?? error);
+    }
+  }
+  throw new LauncherError(t('pathAliasFailed', ROOT), { detail: failure });
+}
+
+/** Removes the alias once neither a launcher nor the database uses the folder any more. */
+function releasePgRoot() {
+  if (!pgRootCache || pgRootCache === ROOT) return;
+  if (lockOwnerAlive(readLock()) || fs.existsSync(path.join(DIR.pgData, 'postmaster.pid'))) return;
+  removeLink(pgRootCache);
+  try {
+    fs.rmdirSync(path.dirname(pgRootCache)); // succeeds only when no other copy of BookOrbit has a link there
+  } catch {
+    // still in use
+  }
+  logLine(`removed ${pgRootCache}`);
+  pgRootCache = null;
+}
+
+const pgTool = (name) => path.join(pgRoot(), 'runtime', 'pgsql', 'bin', `${name}${EXE}`);
+const pgDataArg = () => path.join(pgRoot(), 'data', 'pgdata');
+/** Runs one of the bundled PostgreSQL programs with paths PostgreSQL can handle. */
+const runPg = (config, name, args, options = {}) => runCaptured(pgTool(name), args, { env: pgEnv(config), cwd: pgRoot(), ...options });
 
 function pgEnv(config) {
   const env = { ...process.env, PGPASSWORD: config.dbPassword, PGCLIENTENCODING: 'UTF8', PGCONNECT_TIMEOUT: '10' };
@@ -723,7 +811,7 @@ function pgEnv(config) {
 function bundledPgMajor() {
   const fromInfo = readJson(FILE.buildInfo)?.postgresMajor;
   if (fromInfo) return String(fromInfo);
-  const result = spawnSync(pgTool('postgres'), ['--version'], { encoding: 'utf8', windowsHide: true });
+  const result = spawnSync(path.join(DIR.pgBin, `postgres${EXE}`), ['--version'], { encoding: 'utf8', windowsHide: true });
   const match = /(\d+)(?:\.\d+)?/.exec(result.stdout || '');
   return match ? match[1] : null;
 }
@@ -740,10 +828,10 @@ async function initCluster(config) {
   fs.writeFileSync(passwordFile, `${config.dbPassword}\n`, { mode: 0o600 });
   try {
     const args = [
-      '-D', DIR.pgData,
+      '-D', pgDataArg(),
       '-U', DB_USER,
       '-A', 'scram-sha-256',
-      `--pwfile=${passwordFile}`,
+      `--pwfile=${path.join(pgRoot(), 'data', 'tmp', path.basename(passwordFile))}`,
       '-E', 'UTF8',
       // ICU gives correct case folding and ordering for every script (Cyrillic included) on any Windows.
       '--locale-provider=icu',
@@ -751,7 +839,7 @@ async function initCluster(config) {
       `--locale=${IS_WIN ? 'en-US' : 'C.UTF-8'}`,
       '--no-instructions',
     ];
-    const result = await runCaptured(pgTool('initdb'), args, { env: pgEnv(config), timeoutMs: 300000 });
+    const result = await runPg(config, 'initdb', args, { timeoutMs: 300000 });
     logLine(`initdb exit=${result.code}\n${result.output}`);
     if (result.code !== 0 || !fs.existsSync(path.join(DIR.pgData, 'PG_VERSION'))) {
       fs.rmSync(DIR.pgData, { recursive: true, force: true });
@@ -790,7 +878,7 @@ async function pgStatus(config) {
   if (!clusterExists()) return { running: false, pid: null };
   // pg_ctl trusts postmaster.pid blindly; never let it act on a process id that is no longer PostgreSQL.
   removeStalePidFile();
-  const result = await runCaptured(pgTool('pg_ctl'), ['status', '-D', DIR.pgData], { env: pgEnv(config), timeoutMs: 30000 });
+  const result = await runPg(config, 'pg_ctl', ['status', '-D', pgDataArg()], { timeoutMs: 30000 });
   const match = /PID:\s*(\d+)/.exec(result.output);
   return { running: result.code === 0, pid: match ? Number(match[1]) : null };
 }
@@ -815,10 +903,10 @@ async function stopPostgres(config, mode = 'fast') {
   if (!clusterExists()) return true;
   const status = await pgStatus(config);
   if (!status.running) return true;
-  let result = await runCaptured(pgTool('pg_ctl'), ['stop', '-D', DIR.pgData, '-m', mode, '-w', '-t', '60'], { env: pgEnv(config), timeoutMs: 90000 });
+  let result = await runPg(config, 'pg_ctl', ['stop', '-D', pgDataArg(), '-m', mode, '-w', '-t', '60'], { timeoutMs: 90000 });
   logLine(`pg_ctl stop -m ${mode} exit=${result.code} ${result.output.trim()}`);
   if (result.code !== 0 && mode !== 'immediate') {
-    result = await runCaptured(pgTool('pg_ctl'), ['stop', '-D', DIR.pgData, '-m', 'immediate', '-w', '-t', '30'], { env: pgEnv(config), timeoutMs: 60000 });
+    result = await runPg(config, 'pg_ctl', ['stop', '-D', pgDataArg(), '-m', 'immediate', '-w', '-t', '30'], { timeoutMs: 60000 });
     logLine(`pg_ctl stop -m immediate exit=${result.code} ${result.output.trim()}`);
   }
   return result.code === 0;
@@ -836,8 +924,8 @@ async function startPostgres(config) {
     const port = config.pgPort ?? (await findFreePort(DEFAULT_PG_PORT + attempt * 37));
     writePortableConf(port);
     rotateLog(FILE.pgStartLog, 2 * 1024 * 1024, 1);
-    const args = ['start', '-D', DIR.pgData, '-l', FILE.pgStartLog, '-w', '-t', '120', '-s'];
-    const result = await runCaptured(pgTool('pg_ctl'), args, { env: pgEnv(config), timeoutMs: 180000, discardOutput: true });
+    const args = ['start', '-D', pgDataArg(), '-l', path.join(pgRoot(), 'data', 'logs', path.basename(FILE.pgStartLog)), '-w', '-t', '120', '-s'];
+    const result = await runPg(config, 'pg_ctl', args, { timeoutMs: 180000, discardOutput: true });
     logLine(`pg_ctl start (port ${port}) exit=${result.code}`);
     if (result.code === 0) return port;
     lastOutput = result.output;
@@ -852,11 +940,10 @@ function psqlArgs(port, database) {
 }
 
 async function ensureDatabase(config, port) {
-  const env = pgEnv(config);
-  const query = await runCaptured(pgTool('psql'), [...psqlArgs(port, 'postgres'), '-c', `SELECT 1 FROM pg_database WHERE datname = '${DB_NAME}'`], { env });
+  const query = await runPg(config, 'psql', [...psqlArgs(port, 'postgres'), '-c', `SELECT 1 FROM pg_database WHERE datname = '${DB_NAME}'`]);
   if (query.code !== 0) throw new LauncherError(t('pgStartFailed'), { detail: query.output, logFile: FILE.launcherLog });
   if (query.output.trim() === '1') return;
-  const create = await runCaptured(pgTool('psql'), [...psqlArgs(port, 'postgres'), '-c', `CREATE DATABASE "${DB_NAME}"`], { env });
+  const create = await runPg(config, 'psql', [...psqlArgs(port, 'postgres'), '-c', `CREATE DATABASE "${DB_NAME}"`]);
   logLine(`create database exit=${create.code} ${create.output.trim()}`);
   if (create.code !== 0) throw new LauncherError(t('initDbFailed'), { detail: create.output, logFile: FILE.launcherLog });
 }
@@ -989,15 +1076,11 @@ function ensureFolders() {
 }
 
 function checkInstallation() {
-  for (const file of [pgTool('postgres'), pgTool('pg_ctl'), pgTool('initdb'), pgTool('psql'), path.join(DIR.app, 'dist', 'main.js'), FILE.preload]) {
+  const programs = ['postgres', 'pg_ctl', 'initdb', 'psql'].map((name) => path.join(DIR.pgBin, `${name}${EXE}`));
+  for (const file of [...programs, path.join(DIR.app, 'dist', 'main.js'), FILE.preload]) {
     if (!fs.existsSync(file)) throw new LauncherError(t('missingFile', file));
   }
-  if (IS_WIN) {
-    const codePage = systemCodePage();
-    const representable = isRepresentableInCodePage(ROOT, codePage);
-    if (representable === false) throw new LauncherError(t('pathNotAnsi', ROOT, codePage));
-    if (representable === null) say(t('pathNonAscii'));
-  }
+  pgRoot(); // fails with an explanation when PostgreSQL cannot be given a usable path
   if (clusterExists()) {
     const have = fs.readFileSync(path.join(DIR.pgData, 'PG_VERSION'), 'utf8').trim();
     const need = bundledPgMajor();
@@ -1374,14 +1457,16 @@ async function backupMain(target) {
   checkInstallation();
   fs.mkdirSync(DIR.backups, { recursive: true });
   const file = path.resolve(target || path.join(DIR.backups, `bookorbit-db-${timestamp()}.dump`));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // The dump is written by Node.js, so the file name may contain any characters.
   const result = await withDatabase(config, { requireStopped: false }, (port) =>
-    runCaptured(pgTool('pg_dump'), ['-h', '127.0.0.1', '-p', String(port), '-U', DB_USER, '-d', DB_NAME, '-Fc', '--no-owner', '-f', file], {
-      env: pgEnv(config),
-      timeoutMs: 60 * 60 * 1000,
-    }),
+    runPg(config, 'pg_dump', ['-h', '127.0.0.1', '-p', String(port), '-U', DB_USER, '-d', DB_NAME, '-Fc', '--no-owner'], { stdoutFile: file, timeoutMs: 60 * 60 * 1000 }),
   );
   logLine(`pg_dump exit=${result.code} ${result.output.trim()}`);
-  if (result.code !== 0 || !fs.existsSync(file)) throw new LauncherError(t('backupFailed'), { detail: result.output.trim(), logFile: FILE.launcherLog });
+  if (result.code !== 0 || !fs.existsSync(file) || fs.statSync(file).size === 0) {
+    fs.rmSync(file, { force: true });
+    throw new LauncherError(t('backupFailed'), { detail: result.output.trim(), logFile: FILE.launcherLog });
+  }
   say(t('backupDone', file));
   say(t('backupNote'));
   return 0;
@@ -1397,17 +1482,16 @@ async function restoreMain(source) {
   if (!fs.existsSync(file)) throw new LauncherError(t('restoreNoFile', file));
   say(t('restoreRunning'));
   const result = await withDatabase(config, { requireStopped: true }, async (port) => {
-    const env = pgEnv(config);
     const admin = psqlArgs(port, 'postgres');
-    const drop = await runCaptured(pgTool('psql'), [...admin, '-c', `DROP DATABASE IF EXISTS "${DB_NAME}" WITH (FORCE)`], { env });
+    const drop = await runPg(config, 'psql', [...admin, '-c', `DROP DATABASE IF EXISTS "${DB_NAME}" WITH (FORCE)`]);
     if (drop.code !== 0) return drop;
-    const create = await runCaptured(pgTool('psql'), [...admin, '-c', `CREATE DATABASE "${DB_NAME}"`], { env });
+    const create = await runPg(config, 'psql', [...admin, '-c', `CREATE DATABASE "${DB_NAME}"`]);
     if (create.code !== 0) return create;
-    return runCaptured(
-      pgTool('pg_restore'),
-      ['-h', '127.0.0.1', '-p', String(port), '-U', DB_USER, '-d', DB_NAME, '--no-owner', '--exit-on-error', file],
-      { env, timeoutMs: 2 * 60 * 60 * 1000 },
-    );
+    // The backup is read by Node.js and piped in, so its file name may contain any characters.
+    return runPg(config, 'pg_restore', ['-h', '127.0.0.1', '-p', String(port), '-U', DB_USER, '-d', DB_NAME, '--no-owner', '--exit-on-error'], {
+      stdinFile: file,
+      timeoutMs: 2 * 60 * 60 * 1000,
+    });
   });
   logLine(`restore exit=${result.code} ${result.output.trim()}`);
   if (result.code !== 0) throw new LauncherError(t('restoreFailed'), { detail: result.output.trim().split(/\r?\n/).slice(-15).join('\n'), logFile: FILE.launcherLog });
@@ -1456,7 +1540,11 @@ async function main() {
   lang = detectLanguage();
 
   if (options.command === 'watchdog') {
-    await watchdogMain(Number(options.value));
+    try {
+      await watchdogMain(Number(options.value));
+    } finally {
+      releasePgRoot();
+    }
     return 0;
   }
   if (options.command === 'version') {
@@ -1493,6 +1581,8 @@ async function main() {
     }
     await pauseBeforeClosing(options);
     return 1;
+  } finally {
+    releasePgRoot();
   }
 }
 

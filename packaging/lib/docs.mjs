@@ -31,8 +31,8 @@ ${versions.join(', ')}.
 
 БЫСТРЫЙ СТАРТ
 ${rule('-')}
-1. Распакуйте архив ЦЕЛИКОМ в обычную папку с коротким путём из латинских
-   букв, например  C:\\BookOrbit
+1. Распакуйте архив ЦЕЛИКОМ в обычную папку на локальном диске. Лучше всего
+   подходит короткий путь, например  C:\\BookOrbit
    Не запускайте программу прямо из архива и не кладите её в Program Files.
 
 2. Запустите  Start-BookOrbit.cmd
@@ -73,6 +73,11 @@ ${rule('-')}
 
 Вне своей папки программа ничего не хранит и ничего не пишет в реестр.
 Чтобы удалить BookOrbit, остановите его и удалите папку.
+
+Единственное исключение: если в пути к папке программы есть нелатинские
+буквы (например C:\\Users\\Иван\\BookOrbit), то на время работы создаётся
+служебная ссылка  C:\\Users\\Public\\BookOrbitPortable\\...  Она нужна базе данных
+PostgreSQL, которая не понимает такие пути, и удаляется при остановке.
 
 
 НАСТРОЙКИ:  data\\config.env
@@ -136,11 +141,8 @@ ${rule('-')}
   BookOrbit ${version} умеет запускать kepubify только в Linux и macOS.
 * Поставщик метаданных Kobo, которому нужен Python, не включён.
 * Отдельная служба озвучивания (read-aloud worker) не включена.
-* Путь к папке программы должен состоять из символов системной кодировки
-  Windows. Латиница подходит всегда; кириллица — только в русской Windows.
-  На имена папок и файлов с книгами это ограничение не распространяется.
-* Не размещайте программу на сетевом диске: база данных должна лежать на
-  локальном диске.
+* Программа должна лежать на локальном диске, не на сетевом: этого требует
+  база данных.
 * BookOrbit рассчитан на работу в Linux-контейнере; в Windows он официально
   не тестируется. Эта сборка проверена автоматическим тестом (запуск,
   создание библиотеки, сканирование, обложки, поиск, чтение файлов,
@@ -183,8 +185,8 @@ Unofficial portable Windows build of an unmodified BookOrbit ${version}
 (${upstream}). It is not an official BookOrbit release and is not supported
 by the BookOrbit authors.
 
-1. Extract the whole archive to a short path made of Latin letters, for
-   example C:\\BookOrbit (not Program Files, not a network drive).
+1. Extract the whole archive to a folder on a local disk, ideally a short
+   path such as C:\\BookOrbit (not Program Files, not a network drive).
 2. Run Start-BookOrbit.cmd. If Windows SmartScreen warns about an unknown
    publisher, choose "More info" and "Run anyway".
 3. The browser opens http://localhost:3000. Create the administrator account;
@@ -194,6 +196,8 @@ by the BookOrbit authors.
    Stop-BookOrbit.cmd.
 
 All data lives in the data folder; settings are in data\\config.env.
+If the folder path contains non-Latin letters, a helper link is created in
+C:\\Users\\Public\\BookOrbitPortable while BookOrbit runs (PostgreSQL needs it).
 Back up by stopping BookOrbit and copying the data folder.
 Not available in this build: KEPUB conversion for Kobo, the Python-based Kobo
 metadata provider and the read-aloud worker.

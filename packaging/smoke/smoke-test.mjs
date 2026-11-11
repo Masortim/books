@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// End-to-end test of the portable folder, run against the real thing: the zip is extracted into
-// a folder whose name contains a space and a non-ASCII character, BookOrbit is started through
-// the launcher and exercised over HTTP the way the web interface does.
+// End-to-end test of the portable folder, run against the real thing: the zip is extracted,
+// BookOrbit is started through the launcher and exercised over HTTP the way the web interface
+// does. It runs first from a folder with a space in its name, later from one with Cyrillic letters.
 //
 //   node smoke-test.mjs --zip <archive.zip> --work <dir> --result <result.json> [--upstream <checkout>]
 //   node smoke-test.mjs --bundle <folder>   --work <dir> --result <result.json>
@@ -59,10 +59,11 @@ function expect(condition, message) {
 // ---------------------------------------------------------------------------------------------
 
 const work = path.resolve(options.work);
-// A space and a non-ASCII character that exists in Western code pages: PostgreSQL has to cope.
-const installParent = path.join(work, 'Portable Test é');
-const movedParent = path.join(work, 'Moved Test é');
-// Cyrillic names are outside the Western code page: this is what a user's book folders look like.
+const installParent = path.join(work, 'Portable Test');
+// Later the folder is moved here. Cyrillic letters are outside the code page of a Western Windows,
+// which PostgreSQL cannot handle by itself: the launcher has to give it an ASCII alias.
+const movedParent = path.join(work, 'Перенос é');
+// This is what a user's book folders look like.
 const libraryDir = path.join(work, 'Библиотека', 'Книги и комиксы');
 let root = path.join(installParent, 'BookOrbit-Portable');
 
@@ -674,8 +675,60 @@ async function main() {
     expect(cover.status === 200 && imageKind(cover.bytes), `cover: HTTP ${cover.status}`);
     const download = await fetchBytes(`/books/files/${byTitle(fixtures.epubEn.title).files[0].id}/download`);
     expect(download.status === 200 && download.bytes.length === fixtures.epubEn.size, `download: HTTP ${download.status}`);
-    await stopWithCommand();
     return `started in ${fourth.seconds} s from ${root}`;
+  });
+
+  await check('folder with Cyrillic letters in its path: PostgreSQL runs through an ASCII alias', async () => {
+    const alias = /PostgreSQL uses (.+?) as the path of/.exec(fs.readFileSync(path.join(paths().logs, 'launcher.log'), 'utf8').split(/\r?\n/).reverse().join('\n'))?.[1];
+    expect(alias, 'the launcher did not report an alias');
+    // eslint-disable-next-line no-control-regex
+    expect(/^[\x20-\x7e]+$/.test(alias), `the alias is not plain ASCII: ${alias}`);
+    expect(fs.existsSync(path.join(alias, 'build-info.json')), `the alias ${alias} does not lead to the application folder`);
+    fixtures.alias = alias;
+
+    // New books still arrive, covers of PDF and DjVu still render: the helper programs get usable paths.
+    if (tools.poppler) {
+      const extra = writeFixture('Документы/Второй документ.pdf', makePdf({ title: 'Второй документ', author: 'Иван Тестов' }));
+      await api('POST', `/scanner/libraries/${libraryId}/scan`);
+      const begin = Date.now();
+      let found = null;
+      while (!found && Date.now() - begin < 120000) {
+        await sleep(1500);
+        found = (await listBooks(libraryId)).find((book) => book.title === 'Второй документ');
+        if (found && !found.hasCover) found = null;
+      }
+      expect(found, `the PDF added after the move (${extra.file}) did not get a cover`);
+    }
+    if (fixtures.djvu) {
+      const fileId = byTitle(fixtures.djvu.title).files[0].id;
+      const page = await fetchBytes(`/djvu/files/${fileId}/pages/0?size=1280`);
+      expect(page.status === 200 && imageKind(page.bytes), `DjVu page: HTTP ${page.status} ${page.bytes.subarray(0, 200).toString('utf8')}`);
+    }
+
+    // A database backup into a folder with Cyrillic letters, and back.
+    const dump = path.join(movedParent, 'Копия базы.dump');
+    const backup = await run(paths().node, [paths().launcher, '--backup', dump], { cwd: root, env: launcherEnv(), timeoutMs: 300000 });
+    expect(backup.code === 0 && fs.existsSync(dump) && fs.statSync(dump).size > 10000, `backup: exit ${backup.code} ${backup.output.slice(-400)}`);
+
+    // Kill the launcher: the watchdog has to stop the database and remove the alias.
+    launcher.child.kill('SIGKILL');
+    await waitForExit(launcher, 10000);
+    const begin = Date.now();
+    while (fs.existsSync(paths().lock) || fs.existsSync(path.join(paths().pgData, 'postmaster.pid')) || fs.existsSync(alias)) {
+      expect(Date.now() - begin < 90000, `after 90 s: lock ${fs.existsSync(paths().lock)}, database ${fs.existsSync(path.join(paths().pgData, 'postmaster.pid'))}, alias ${fs.existsSync(alias)}`);
+      await sleep(1000);
+    }
+
+    const restore = await run(paths().node, [paths().launcher, '--restore', dump], { cwd: root, env: launcherEnv(), timeoutMs: 600000 });
+    expect(restore.code === 0, `restore: exit ${restore.code} ${restore.output.slice(-600)}`);
+
+    const fifth = await startLauncher();
+    base = fifth.lock.localUrl;
+    await login(credentials);
+    expect((await listBooks(libraryId)).length >= books.length, 'books are missing after the restore');
+    await stopWithCommand();
+    expect(!fs.existsSync(alias), `the alias ${alias} was left behind after a normal stop`);
+    return `alias ${alias} created, used by the database and helper programs, removed on stop and after a kill`;
   });
 
   await check('nothing was written outside the application folder', () => {

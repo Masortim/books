@@ -55,7 +55,8 @@ jobs:
             .work/app
             .work/runtime
             .work/state.json
-          key: portable-v1-${{ hashFiles('packaging/sources.json', 'packaging/build.mjs', 'packaging/lib/**') }}-${{ inputs.upstream_ref }}
+          # The same inputs build.mjs fingerprints: a change in any of them rebuilds app and runtime.
+          key: portable-v1-${{ hashFiles('packaging/sources.json', 'packaging/build.mjs', 'packaging/lib/app.mjs', 'packaging/lib/runtime.mjs', 'packaging/lib/util.mjs', 'packaging/lib/pe.mjs') }}-${{ inputs.upstream_ref }}
           restore-keys: |
             portable-v1-
 
