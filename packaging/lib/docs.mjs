@@ -1,0 +1,280 @@
+// Texts that ship inside the portable folder: the user's README and the third-party notices.
+
+const rule = (char, length = 78) => char.repeat(length);
+
+export function renderReadme(info) {
+  const version = info.appVersion;
+  const upstream = info.upstream.repository;
+  const hasDjvu = (info.tools?.path ?? []).some((entry) => entry.includes('djvulibre'));
+  const component = (name) => info.components.find((item) => item.name === name)?.version;
+  const versions = [
+    component('Node.js') && `Node.js ${component('Node.js')}`,
+    component('PostgreSQL') && `PostgreSQL ${component('PostgreSQL')}`,
+    component('pgvector') && `pgvector ${component('pgvector')}`,
+    component('FFmpeg') && 'FFmpeg',
+    component('Poppler') && 'Poppler',
+    hasDjvu && 'DjVuLibre',
+  ].filter(Boolean);
+
+  return `BookOrbit ${version} — портативная сборка для Windows (неофициальная)
+${rule('=')}
+
+Это НЕОФИЦИАЛЬНАЯ сборка. Внутри — немодифицированный BookOrbit ${version}
+(${upstream}, коммит ${info.upstream.commit.slice(0, 12)})
+и всё, что нужно ему для работы без установки и без Docker:
+${versions.join(', ')}.
+Авторы BookOrbit эту сборку не выпускали и поддержку по ней не оказывают.
+Сборка: ${info.packageRevision}, ${info.builtAt.slice(0, 10)}.
+
+Требования: Windows 10 или 11, 64-разрядная. Около 1 ГБ на диске и 2 ГБ памяти.
+
+
+БЫСТРЫЙ СТАРТ
+${rule('-')}
+1. Распакуйте архив ЦЕЛИКОМ в обычную папку с коротким путём из латинских
+   букв, например  C:\\BookOrbit
+   Не запускайте программу прямо из архива и не кладите её в Program Files.
+
+2. Запустите  Start-BookOrbit.cmd
+   Windows может показать предупреждение о неизвестном издателе
+   («Система Windows защитила ваш компьютер»). Нажмите «Подробнее», затем
+   «Выполнить в любом случае».
+
+3. Откроется окно, в котором виден ход запуска. Первый запуск занимает до
+   минуты: создаётся база данных. Затем сам откроется браузер с адресом
+   http://localhost:3000
+
+4. Создайте учётную запись администратора. В поле «Setup token» вставьте
+   код установки: он показан в окне запуска и уже скопирован в буфер обмена
+   (Ctrl+V). Код нужен только один раз.
+
+5. Создайте библиотеку и укажите папку с книгами: папку books рядом с
+   программой или любую другую папку на том же диске.
+
+Окно BookOrbit должно оставаться открытым, пока вы пользуетесь программой
+(его можно свернуть).
+
+
+ОСТАНОВКА
+${rule('-')}
+Нажмите Ctrl+C в окне BookOrbit или просто закройте это окно.
+Другой способ — запустить  Stop-BookOrbit.cmd
+
+
+ЧТО ГДЕ ЛЕЖИТ
+${rule('-')}
+  Start-BookOrbit.cmd    запуск
+  Stop-BookOrbit.cmd     остановка
+  data\\                  ВСЕ ваши данные: база, обложки, настройки, журналы
+  data\\config.env        настройки (открывается Блокнотом)
+  data\\logs\\             журналы работы
+  books\\                 папка для книг (пользоваться ею необязательно)
+  app\\, runtime\\         программа и её окружение; при работе не меняются
+
+Вне своей папки программа ничего не хранит и ничего не пишет в реестр.
+Чтобы удалить BookOrbit, остановите его и удалите папку.
+
+
+НАСТРОЙКИ:  data\\config.env
+${rule('-')}
+Файл появляется после первого запуска. После правки перезапустите BookOrbit.
+
+  PORT=3000              порт веб-интерфейса. Если порт занят, укажите другой.
+  HOST=127.0.0.1         BookOrbit виден только с этого компьютера.
+  HOST=0.0.0.0           BookOrbit виден с других устройств в домашней сети
+                         (телефон, планшет, читалка). Windows спросит
+                         разрешение для брандмауэра — разрешите частные сети.
+  APP_URL=http://192.168.1.10:3000
+                         адрес, по которому BookOrbit открывают с других
+                         устройств; нужен для OPDS, Kobo и KOReader.
+  LIBRARY_BROWSE_ROOT=E:\\
+                         где можно выбирать папки библиотек (см. ниже).
+
+В этот же файл можно дописывать и другие переменные окружения BookOrbit
+из его документации: ${upstream}
+
+
+ПАПКИ С КНИГАМИ
+${rule('-')}
+BookOrbit разрешает выбирать папки библиотек только внутри одной корневой
+папки. По умолчанию это весь диск, на котором лежит программа (например D:\\).
+Если книги лежат на другом диске, укажите его в data\\config.env:
+
+  LIBRARY_BROWSE_ROOT=E:\\
+
+Только что скопированные файлы BookOrbit добавляет не сразу: он ждёт около
+10 секунд на каждый файл, чтобы убедиться, что копирование закончено.
+${hasDjvu ? '' : '\nВ этой сборке нет DjVuLibre: файлы DjVu попадут в библиотеку, но читать их в\nбраузере будет нельзя.\n'}
+
+РЕЗЕРВНАЯ КОПИЯ И ПЕРЕНОС
+${rule('-')}
+Полная копия: остановите BookOrbit и скопируйте папку data целиком.
+
+Только база данных (BookOrbit может быть запущен):
+  Start-BookOrbit.cmd --backup
+Файл появится в data\\backups. Восстановление (BookOrbit остановлен):
+  Start-BookOrbit.cmd --restore data\\backups\\имя-файла.dump
+
+Перенос на другой компьютер или диск: остановите BookOrbit и перенесите всю
+папку программы. Библиотеки запоминают полный путь к папкам с книгами. Если
+после переноса буква диска или путь к книгам изменились, исправьте путь в
+настройках библиотеки и запустите повторное сканирование.
+
+
+ОБНОВЛЕНИЕ НА НОВУЮ СБОРКУ
+${rule('-')}
+1. Остановите BookOrbit.
+2. Распакуйте новую сборку в НОВУЮ папку.
+3. Перенесите в неё папку data (и books, если пользуетесь ею) из старой.
+4. Запустите Start-BookOrbit.cmd — база данных обновится сама.
+Перед обновлением сделайте копию папки data.
+
+
+ОГРАНИЧЕНИЯ ЭТОЙ СБОРКИ
+${rule('-')}
+* Преобразование книг в формат KEPUB для читалок Kobo недоступно:
+  BookOrbit ${version} умеет запускать kepubify только в Linux и macOS.
+* Поставщик метаданных Kobo, которому нужен Python, не включён.
+* Отдельная служба озвучивания (read-aloud worker) не включена.
+* Путь к папке программы должен состоять из символов системной кодировки
+  Windows. Латиница подходит всегда; кириллица — только в русской Windows.
+  На имена папок и файлов с книгами это ограничение не распространяется.
+* Не размещайте программу на сетевом диске: база данных должна лежать на
+  локальном диске.
+* BookOrbit рассчитан на работу в Linux-контейнере; в Windows он официально
+  не тестируется. Эта сборка проверена автоматическим тестом (запуск,
+  создание библиотеки, сканирование, обложки, поиск, чтение файлов,
+  перезапуск), но отдельные функции могут вести себя иначе.
+
+
+ЕСЛИ ЧТО-ТО НЕ РАБОТАЕТ
+${rule('-')}
+* Окно сразу сообщает об ошибке — прочитайте текст: там сказано, что именно
+  не так (занят порт, неподходящий путь, архив распакован не полностью).
+* Подробности — в журналах в папке data\\logs:
+    launcher.log   запуск и остановка
+    server.log     сам BookOrbit
+    postgres-*.log база данных
+* Запуск с выводом журнала сервера прямо в окно:
+    Start-BookOrbit.cmd --verbose
+* После сбоя питания или зависания просто запустите BookOrbit снова: он сам
+  приведёт базу данных в порядок.
+* Антивирус при первом запуске проверяет тысячи файлов программы, поэтому
+  первый запуск может быть медленным.
+
+
+ЛИЦЕНЗИИ
+${rule('-')}
+BookOrbit распространяется по лицензии GNU AGPL-3.0 с дополнительными
+условиями: см. файлы LICENSE, NOTICE и ADDITIONAL_TERMS.md. Исходный код
+этой версии: ${upstream}/tree/${info.upstream.tag}
+Если вы передаёте эту сборку другим людям или даёте им доступ к ней по сети,
+на вас распространяются условия этих лицензий.
+
+Сведения об остальных компонентах и их лицензиях: THIRD-PARTY-NOTICES.txt и
+папка licenses. Скрипты, которыми собрана эта сборка, лежат в репозитории,
+из которого она скачана.
+
+
+${rule('=')}
+ENGLISH SUMMARY
+${rule('=')}
+Unofficial portable Windows build of an unmodified BookOrbit ${version}
+(${upstream}). It is not an official BookOrbit release and is not supported
+by the BookOrbit authors.
+
+1. Extract the whole archive to a short path made of Latin letters, for
+   example C:\\BookOrbit (not Program Files, not a network drive).
+2. Run Start-BookOrbit.cmd. If Windows SmartScreen warns about an unknown
+   publisher, choose "More info" and "Run anyway".
+3. The browser opens http://localhost:3000. Create the administrator account;
+   paste the setup token shown in the BookOrbit window (it is already in the
+   clipboard).
+4. To stop, press Ctrl+C in the BookOrbit window, close it, or run
+   Stop-BookOrbit.cmd.
+
+All data lives in the data folder; settings are in data\\config.env.
+Back up by stopping BookOrbit and copying the data folder.
+Not available in this build: KEPUB conversion for Kobo, the Python-based Kobo
+metadata provider and the read-aloud worker.
+Licences: LICENSE, NOTICE, ADDITIONAL_TERMS.md, THIRD-PARTY-NOTICES.txt.
+`;
+}
+
+const POSTGRESQL_LICENSE = `PostgreSQL Database Management System
+(also known as Postgres, formerly known as Postgres95)
+
+Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+
+Portions Copyright (c) 1994, The Regents of the University of California
+
+Permission to use, copy, modify, and distribute this software and its
+documentation for any purpose, without fee, and without a written agreement
+is hereby granted, provided that the above copyright notice and this
+paragraph and the following two paragraphs appear in all copies.
+
+IN NO EVENT SHALL THE UNIVERSITY OF CALIFORNIA BE LIABLE TO ANY PARTY FOR
+DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, INCLUDING
+LOST PROFITS, ARISING OUT OF THE USE OF THIS SOFTWARE AND ITS
+DOCUMENTATION, EVEN IF THE UNIVERSITY OF CALIFORNIA HAS BEEN ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+THE UNIVERSITY OF CALIFORNIA SPECIFICALLY DISCLAIMS ANY WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS FOR A PARTICULAR PURPOSE.  THE SOFTWARE PROVIDED HEREUNDER IS
+ON AN "AS IS" BASIS, AND THE UNIVERSITY OF CALIFORNIA HAS NO OBLIGATIONS TO
+PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.`;
+
+export function renderNotices(info, npmPackages) {
+  const lines = [];
+  lines.push('THIRD-PARTY NOTICES', rule('='), '');
+  lines.push(
+    'This folder is an unofficial portable package. It contains an unmodified build of',
+    `BookOrbit ${info.appVersion} together with the separate programs it needs at run time.`,
+    'Each component stays under its own licence. Nothing below is a licence for the whole.',
+    '',
+    `Package revision: ${info.packageRevision}    Built: ${info.builtAt}`,
+    `Built by: ${info.builtBy}`,
+    '',
+  );
+
+  lines.push(rule('-'), 'BookOrbit', rule('-'));
+  lines.push(
+    `Version:  ${info.appVersion} (commit ${info.upstream.commit})`,
+    'Licence:  GNU Affero General Public License v3.0 only, with additional terms',
+    '          see LICENSE, NOTICE and ADDITIONAL_TERMS.md in this folder',
+    `Source:   ${info.upstream.repository}/tree/${info.upstream.tag}`,
+    'Changes:  none. The source was built as published; the folder app contains the result.',
+    '          Files that only matter to developers (source maps, type declarations) were left out.',
+    'The launcher in runtime\\launcher and the batch files are a separate work that starts',
+    'BookOrbit and the database as independent programs.',
+    '',
+  );
+
+  for (const component of info.components) {
+    lines.push(rule('-'), component.name, rule('-'));
+    lines.push(`Version:  ${component.version}`);
+    lines.push(`Licence:  ${component.license}`);
+    if (component.licenseFile) lines.push(`          text: ${component.licenseFile.replace(/\//g, '\\')}`);
+    lines.push(`Obtained: ${component.source}`);
+    if (component.sha256) lines.push(`SHA-256:  ${component.sha256}`);
+    if (component.sourceCode) lines.push(`Source:   ${component.sourceCode}`);
+    if (component.note) lines.push(`Note:     ${component.note}`);
+    if (component.packages) {
+      lines.push('Packages:');
+      for (const [name, version] of Object.entries(component.packages)) lines.push(`          ${name} ${version}`);
+    }
+    if (component.files) lines.push(`Files:    ${component.files.join(', ')}`);
+    lines.push('');
+  }
+  if (info.components.length > 0) {
+    lines.push('Licence texts that came with the components are in the folder "licenses".', '');
+    lines.push(rule('-'), 'PostgreSQL License (PostgreSQL and pgvector)', rule('-'), POSTGRESQL_LICENSE, '');
+  }
+
+  lines.push(rule('-'), `npm packages inside app\\node_modules (${npmPackages.length})`, rule('-'));
+  lines.push('Each package keeps its own licence file in its folder. name version - licence', '');
+  for (const pkg of npmPackages) lines.push(`${pkg.name} ${pkg.version} - ${pkg.license}`);
+  lines.push('');
+  return lines.join('\n');
+}
