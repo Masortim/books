@@ -1,53 +1,77 @@
-// Builds BookOrbit from the pinned upstream source (with the portable patches in packaging/patches/)
+// Builds BookOrbit from the pinned upstream source (with the portable mods in packaging/mods/)
 // and lays out the application folder the same way the official container image does (/app).
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { applyPortableMods, exportPortableDiff, verifyPortableMods } from '../mods/index.mjs';
 import { IS_WIN, copyDir, directoryStats, download, extractTarGz, formatBytes, hashFile, log, mkdirp, moveDir, readJson, rmrf, sh, walk, warn, writeJson } from './util.mjs';
 
 const git = (args, options = {}) => sh('git', args, { logName: 'upstream', ...options });
 
-/** True when every patch recorded in sources.json has landed in the checkout (marker strings). */
-function patchesApplied(dir, patches) {
-  for (const entry of patches) {
-    const [rel, marker] = entry.marker.split(':');
-    let text = '';
-    try {
-      text = fs.readFileSync(path.join(dir, rel), 'utf8');
-    } catch {
-      return false;
-    }
-    if (!text.includes(marker)) return false;
+export function resolvePackagingRepoUrl() {
+  if (process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY) {
+    return `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}`;
   }
-  return true;
+  return 'https://github.com/Masortim/books';
 }
 
-/** Verifies every patch file against sources.json and applies it to a clean checkout. */
-async function applyPatches(ctx, dir) {
-  const patches = ctx.sources.patches ?? [];
-  for (const entry of patches) {
+/**
+ * Applies optional user-supplied .patch files (with 3-way and reduced-context fallbacks so minor
+ * upstream line shifts do not collide), then applies all symbol-anchored mods in packaging/mods/,
+ * verifies their contracts, and exports the complete unified diff to `.work/bookorbit-portable.patch`.
+ */
+async function applyModifications(ctx, dir) {
+  const extraPatches = ctx.sources.patches ?? [];
+  for (const entry of extraPatches) {
     const file = path.join(ctx.packaging, entry.file);
-    const sha256 = await hashFile(file);
-    if (sha256 !== entry.sha256) {
-      throw new Error(`Patch ${entry.file} does not match sources.json: expected sha256 ${entry.sha256}, got ${sha256}.`);
+    if (entry.sha256) {
+      const sha256 = await hashFile(file);
+      if (sha256 !== entry.sha256) {
+        throw new Error(`Patch ${entry.file} does not match sources.json: expected sha256 ${entry.sha256}, got ${sha256}.`);
+      }
     }
-    const check = await git(['-C', dir, 'apply', '--check', file], { allowFail: true, quiet: true });
-    if (check.code !== 0) {
-      throw new Error(`Patch ${entry.file} does not apply cleanly to upstream ${ctx.sources.upstream.tag}@${ctx.sources.upstream.commit}: ${check.output.trim() || 'no output'}`);
+    const strategies = [
+      ['apply'],
+      ['apply', '--3way'],
+      ['apply', '-C1'],
+    ];
+    let applied = false;
+    let lastOutput = '';
+    for (const args of strategies) {
+      const check = await git(['-C', dir, ...args, '--check', file], { allowFail: true, quiet: true });
+      if (check.code === 0) {
+        await git(['-C', dir, ...args, file], { quiet: true });
+        log(`patch applied (${args.join(' ')}): ${entry.file}`);
+        applied = true;
+        break;
+      }
+      lastOutput = check.output.trim();
     }
-    await git(['-C', dir, 'apply', file], { quiet: true });
-    log(`patch applied: ${entry.file}`);
+    if (!applied) {
+      throw new Error(`Patch ${entry.file} does not apply to upstream ${ctx.sources.upstream.tag}: ${lastOutput || 'no output'}`);
+    }
+    if (entry.marker) {
+      const [rel, marker] = entry.marker.split(':');
+      const text = fs.existsSync(path.join(dir, rel)) ? fs.readFileSync(path.join(dir, rel), 'utf8') : '';
+      if (!text.includes(marker)) throw new Error(`Patch ${entry.file} applied, but marker "${marker}" is missing from ${rel}.`);
+    }
   }
-  if (!patchesApplied(dir, patches)) {
-    throw new Error(`Patches were applied but their marker strings are missing from ${dir}.`);
-  }
+
+  const packagingRepoUrl = resolvePackagingRepoUrl();
+  const mods = applyPortableMods(dir, { packagingRepoUrl });
+  verifyPortableMods(dir, { packagingRepoUrl });
+  for (const mod of mods) log(`mod applied: ${mod.id}`);
+
+  const generatedPatchFile = path.join(ctx.paths.work, 'bookorbit-portable.patch');
+  const exported = await exportPortableDiff(dir, generatedPatchFile, git);
+  log(`exported combined patch: ${exported.file} (sha256 ${exported.sha256.slice(0, 16)}...)`);
+  return { mods, exported };
 }
 
 /** Clones the upstream repository at the pinned tag, verifies the commit it resolves to and applies
- * the portable patches (the portable build ships a modified BookOrbit, see packaging/patches/). */
+ * the portable modifications (see packaging/mods/). */
 export async function fetchUpstream(ctx) {
   const { repo, tag, commit } = ctx.sources.upstream;
-  const patches = ctx.sources.patches ?? [];
   const dir = ctx.paths.upstream;
   let head = null;
   if (fs.existsSync(path.join(dir, '.git'))) {
@@ -56,14 +80,14 @@ export async function fetchUpstream(ctx) {
       log(`upstream checkout is at ${head}; cloning again`);
       head = null;
     } else if (head) {
-      // Restore the clean upstream tree so re-running the stage applies the current patches cleanly.
+      // Restore the clean upstream tree so re-running the stage applies the current mods cleanly.
       await git(['-C', dir, 'reset', '--hard', 'HEAD'], { quiet: true });
       await git(['-C', dir, 'clean', '-fd'], { quiet: true });
     }
   }
   if (!head) {
     rmrf(dir);
-    // autocrlf must stay off: pnpm verifies the patch files byte for byte.
+    // autocrlf must stay off: pnpm verifies upstream's own dependency patch files byte for byte.
     await git(['-c', 'core.autocrlf=false', '-c', 'core.longpaths=true', '-c', 'advice.detachedHead=false', 'clone', '--depth', '1', '--branch', tag, repo, dir]);
     head = (await git(['-C', dir, 'rev-parse', 'HEAD'], { quiet: true })).output.trim();
   }
@@ -71,15 +95,36 @@ export async function fetchUpstream(ctx) {
     throw new Error(`Upstream tag ${tag} resolves to ${head}, but ${commit} is pinned in sources.json. The tag was moved or the pin is stale.`);
   }
   if (!commit) warn(`upstream commit is not pinned; building ${tag} at ${head}`);
-  await applyPatches(ctx, dir);
+  const { mods, exported } = await applyModifications(ctx, dir);
   const version = tag;
-  log(`upstream ${repo} ${tag} @ ${head} + ${patches.length} patch(es)`);
-  return { repo, tag, commit: head, version, patches: patches.map((entry) => ({ file: entry.file, sha256: entry.sha256 })) };
+  log(`upstream ${repo} ${tag} @ ${head} + ${mods.length} mod(s)`);
+  return {
+    repo,
+    tag,
+    commit: head,
+    version,
+    mods,
+    patches: [{ file: exported.file, sha256: exported.sha256 }],
+  };
 }
 
-/** Provides the Node.js that builds (and on Windows also ships) and pnpm at the pinned versions. */
+/** Provides the Node.js that builds (and on Windows also ships) and pnpm at the required versions. */
 export async function setupToolchain(ctx) {
-  const { node, pnpm } = ctx.sources;
+  const { node } = ctx.sources;
+  let pnpmSpec = ctx.sources.pnpm;
+  const upstreamPkgFile = path.join(ctx.paths.upstream ?? '', 'package.json');
+  if (ctx.paths.upstream && fs.existsSync(upstreamPkgFile)) {
+    const wantedPnpm = String(readJson(upstreamPkgFile).packageManager ?? '').replace(/^pnpm@/, '').split('+')[0].trim();
+    if (wantedPnpm && wantedPnpm !== pnpmSpec.version) {
+      log(`upstream package.json asks for pnpm ${wantedPnpm} (sources.json pins ${pnpmSpec.version}); resolving ${wantedPnpm} from registry.npmjs.org`);
+      const res = await fetch(`https://registry.npmjs.org/pnpm/${encodeURIComponent(wantedPnpm)}`, {
+        headers: { Accept: 'application/json', 'user-agent': 'bookorbit-portable-build' },
+      });
+      if (!res.ok) throw new Error(`Could not resolve pnpm@${wantedPnpm} from registry.npmjs.org: HTTP ${res.status}`);
+      const meta = await res.json();
+      pnpmSpec = { version: wantedPnpm, url: meta.dist.tarball, integrity: meta.dist.integrity };
+    }
+  }
   const toolchain = mkdirp(ctx.paths.toolchain);
   let nodeExe;
   let nodeSha256 = null;
@@ -94,8 +139,8 @@ export async function setupToolchain(ctx) {
   const nodeVersion = (await sh(nodeExe, ['--version'], { quiet: true })).output.trim();
   if (IS_WIN && nodeVersion !== `v${node.version}`) throw new Error(`Downloaded node.exe reports ${nodeVersion}, expected v${node.version}`);
 
-  const pnpmTarball = path.join(ctx.paths.downloads, `pnpm-${pnpm.version}.tgz`);
-  await download(pnpm.url, pnpmTarball, { integrity: pnpm.integrity });
+  const pnpmTarball = path.join(ctx.paths.downloads, `pnpm-${pnpmSpec.version}.tgz`);
+  await download(pnpmSpec.url, pnpmTarball, { integrity: pnpmSpec.integrity });
   const pnpmDir = path.join(toolchain, 'pnpm');
   rmrf(pnpmDir);
   await extractTarGz(pnpmTarball, pnpmDir);
@@ -211,8 +256,8 @@ export async function buildApp(ctx, upstream, toolchain) {
 
   const rootPackage = readJson(path.join(src, 'package.json'));
   const wanted = String(rootPackage.packageManager ?? '').replace(/^pnpm@/, '').split('+')[0];
-  if (wanted && wanted !== ctx.sources.pnpm.version) {
-    throw new Error(`Upstream asks for pnpm ${wanted}, but sources.json pins ${ctx.sources.pnpm.version}. Update the pnpm entry in packaging/sources.json.`);
+  if (wanted && wanted !== toolchain.pnpmVersion) {
+    throw new Error(`Upstream asks for pnpm ${wanted}, but toolchain prepared ${toolchain.pnpmVersion}. Re-run the toolchain stage.`);
   }
 
   // The commands mirror upstream's Dockerfile.
@@ -251,7 +296,12 @@ export async function buildApp(ctx, upstream, toolchain) {
   appendModifiedVersionNotice(path.join(app, 'ADDITIONAL_TERMS.md'), { upstream, patches: upstream.patches ?? [] });
   // The patch files themselves: the exact modified source is the upstream checkout plus these.
   const patchesDir = mkdirp(path.join(app, 'patches'));
-  for (const entry of upstream.patches ?? []) fs.copyFileSync(path.join(ctx.packaging, entry.file), path.join(patchesDir, path.basename(entry.file)));
+  for (const entry of upstream.patches ?? []) {
+    const candidates = [path.join(ctx.paths.work, entry.file), path.join(ctx.packaging, entry.file)];
+    const sourceFile = candidates.find((candidate) => fs.existsSync(candidate));
+    if (!sourceFile) throw new Error(`Patch file ${entry.file} not found in ${candidates.join(' or ')}`);
+    fs.copyFileSync(sourceFile, path.join(patchesDir, path.basename(entry.file)));
+  }
   rmrf(deploy);
 
   const before = directoryStats(app);
