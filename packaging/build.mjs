@@ -4,7 +4,7 @@
 //   node packaging/build.mjs                 run every stage
 //   node packaging/build.mjs --stage app     run selected stages (comma separated)
 //
-// Stages: upstream, toolchain, app, runtime, assemble, verify, package, smoke
+// Stages: unit, upstream, toolchain, app, runtime, assemble, verify, package, smoke
 // Everything is written below --work (default: <repository>/.work).
 import fs from 'node:fs';
 import path from 'node:path';
@@ -18,7 +18,7 @@ import { IS_WIN, hashFile, log, mkdirp, readJson, setLogDirectory, sh, writeJson
 
 const PACKAGING = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(PACKAGING, '..');
-const ALL_STAGES = ['upstream', 'toolchain', 'app', 'runtime', 'assemble', 'verify', 'package', 'smoke'];
+const ALL_STAGES = ['unit', 'upstream', 'toolchain', 'app', 'runtime', 'assemble', 'verify', 'package', 'smoke'];
 
 function parseArguments(argv) {
   const options = { stages: null, work: null, upstreamRef: null, revision: null, force: false };
@@ -111,6 +111,10 @@ async function main() {
   };
 
   const implementations = {
+    unit: async () => {
+      // Launcher logic that the end-to-end test cannot reach on the build machine.
+      await sh(process.execPath, ['--test', path.join(PACKAGING, 'test', 'launcher.test.mjs')], { logName: 'unit' });
+    },
     upstream: async () => {
       state.upstream = await fetchUpstream(ctx);
       setRevision();

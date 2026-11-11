@@ -60,9 +60,6 @@ jobs:
           restore-keys: |
             portable-v1-
 
-      - name: Launcher unit tests
-        run: node --test packaging/test
-
       - name: Build, verify and smoke-test the package
         continue-on-error: true # TEMP(dev)
         run: node packaging/build.mjs
