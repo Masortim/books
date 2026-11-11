@@ -1,0 +1,696 @@
+diff --git a/client/src/features/library/components/LibraryCreatorFolders.vue b/client/src/features/library/components/LibraryCreatorFolders.vue
+index fe497ec..3075814 100644
+--- a/client/src/features/library/components/LibraryCreatorFolders.vue
++++ b/client/src/features/library/components/LibraryCreatorFolders.vue
+@@ -91,8 +91,8 @@ function statusOf(check: FolderCheck | undefined): FolderStatus {
+ }
+ 
+ function splitPath(path: string): { parent: string; leaf: string } {
+-  const index = path.lastIndexOf('/')
+-  if (index < 0) return { parent: '', leaf: path }
++  const index = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
++  if (index < 0 || index === path.length - 1) return { parent: '', leaf: path }
+   return { parent: path.slice(0, index + 1), leaf: path.slice(index + 1) }
+ }
+ 
+diff --git a/client/src/features/library/components/__tests__/LibraryCreatorFolders.spec.ts b/client/src/features/library/components/__tests__/LibraryCreatorFolders.spec.ts
+index 2c91df0..c655e75 100644
+--- a/client/src/features/library/components/__tests__/LibraryCreatorFolders.spec.ts
++++ b/client/src/features/library/components/__tests__/LibraryCreatorFolders.spec.ts
+@@ -14,6 +14,18 @@ describe('LibraryCreatorFolders', () => {
+     expect(wrapper.emitted('update:folders')).toEqual([[['/books/fiction']]])
+   })
+ 
++  it('adds a pasted Windows drive path and splits its parent and leaf', async () => {
++    const wrapper = mountFolders()
++
++    await wrapper.get('#manual-folder-path').setValue('E:\\Книги\\Фантастика')
++    await wrapper.get('form').trigger('submit')
++
++    expect(wrapper.emitted('update:folders')).toEqual([[['E:/Книги/Фантастика']]])
++
++    const windows = mountFolders({ folders: ['E:\\Книги\\Фантастика'] })
++    expect(windows.get('li p').findAll('span').map((span) => span.text())).toEqual(['E:\\Книги\\', 'Фантастика'])
++  })
++
+   it('rejects a relative path with a message tied to the field', async () => {
+     const wrapper = mountFolders()
+ 
+diff --git a/client/src/features/library/composables/__tests__/folder-paths.spec.ts b/client/src/features/library/composables/__tests__/folder-paths.spec.ts
+index d3206dd..1dd3e5c 100644
+--- a/client/src/features/library/composables/__tests__/folder-paths.spec.ts
++++ b/client/src/features/library/composables/__tests__/folder-paths.spec.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from 'vitest'
+-import { consolidateFolderPaths, coveringFolderPath, normalizeFolderPath } from '../folder-paths'
++import { consolidateFolderPaths, coveringFolderPath, isAbsoluteFolderPath, normalizeFolderPath } from '../folder-paths'
+ 
+ describe('folder path selection', () => {
+   it('normalizes trailing slashes without changing the filesystem root', () => {
+@@ -18,4 +18,26 @@ describe('folder path selection', () => {
+   it('finds the selected path that already covers a nested folder', () => {
+     expect(coveringFolderPath('/books/fiction/scifi', ['/books', '/books/fiction'])).toBe('/books/fiction')
+   })
++
++  it('normalizes Windows drive paths the same way as POSIX ones', () => {
++    expect(normalizeFolderPath('C:\\Books')).toBe('C:/Books')
++    expect(normalizeFolderPath('C:\\Books\\')).toBe('C:/Books')
++    expect(normalizeFolderPath('E:\\Library\\E\\')).toBe('E:/Library/E')
++    // A drive root keeps its trailing slash: it is a root, not a folder with a redundant separator.
++    expect(normalizeFolderPath('C:\\')).toBe('C:/')
++  })
++
++  it('applies the overlap rules to Windows drive paths', () => {
++    expect(consolidateFolderPaths(['E:\\Books\\Fiction', 'E:\\Books'])).toEqual(['E:/Books'])
++    expect(coveringFolderPath('E:\\Books\\Fiction\\scifi', ['E:\\Books', 'E:\\Books\\Fiction'])).toBe('E:/Books/Fiction')
++  })
++
++  it('recognizes both POSIX and Windows drive paths as absolute', () => {
++    expect(isAbsoluteFolderPath('/books/fiction')).toBe(true)
++    expect(isAbsoluteFolderPath('E:\\Books\\Fiction')).toBe(true)
++    expect(isAbsoluteFolderPath('C:/')).toBe(true)
++    expect(isAbsoluteFolderPath('books/fiction')).toBe(false)
++    expect(isAbsoluteFolderPath('C:relative')).toBe(false)
++    expect(isAbsoluteFolderPath('')).toBe(false)
++  })
+ })
+diff --git a/client/src/features/library/composables/folder-paths.ts b/client/src/features/library/composables/folder-paths.ts
+index 56eed7e..0f66a35 100644
+--- a/client/src/features/library/composables/folder-paths.ts
++++ b/client/src/features/library/composables/folder-paths.ts
+@@ -1,7 +1,16 @@
+ export function normalizeFolderPath(path: string): string {
+-  const trimmed = path.trim() || '/'
++  // Windows paths arrive with backslashes (C:\\Books) and links point at drive roots (C:\\); every
++  // picker rule below compares and splits on '/', so normalize the separator first.
++  const trimmed = (path.trim() || '/').replace(/\\/g, '/')
+   if (trimmed === '/') return '/'
+-  return trimmed.replace(/\/+$/, '')
++  const stripped = trimmed.replace(/\/+$/, '')
++  // A drive root (C:/) keeps its trailing slash: it is a root, not a folder with a redundant separator.
++  return stripped === '' || /^[a-zA-Z]:$/.test(stripped) ? trimmed : stripped
++}
++
++export function isAbsoluteFolderPath(path: string): boolean {
++  const trimmed = path.trim().replace(/\\/g, '/')
++  return trimmed.startsWith('/') || /^[a-zA-Z]:(\/|$)/.test(trimmed)
+ }
+ 
+ export function coveringFolderPath(path: string, candidates: string[]): string | null {
+@@ -20,5 +29,7 @@ export function consolidateFolderPaths(paths: string[]): string[] {
+ }
+ 
+ function isPathInside(path: string, parent: string): boolean {
+-  return parent === '/' ? path.startsWith('/') : path.startsWith(`${parent}/`)
++  // A root ends with '/': '/' or a drive root like C:/. Compare by prefix then; otherwise the
++  // parent is a folder and the separator itself marks the boundary.
++  return parent.endsWith('/') ? path.startsWith(parent) : path.startsWith(`${parent}/`)
+ }
+diff --git a/client/src/features/library/composables/folder-picker/__tests__/folder-picker-rules.spec.ts b/client/src/features/library/composables/folder-picker/__tests__/folder-picker-rules.spec.ts
+index 65d506d..27dcaaf 100644
+--- a/client/src/features/library/composables/folder-picker/__tests__/folder-picker-rules.spec.ts
++++ b/client/src/features/library/composables/folder-picker/__tests__/folder-picker-rules.spec.ts
+@@ -6,7 +6,10 @@ import {
+   attentionFor,
+   booksAs,
+   folderStatus,
++  isInside,
++  leafName,
+   overlapStatus,
++  parentPath,
+   rangeBetween,
+   toggleFolder,
+   type PickerLibrary,
+@@ -133,3 +136,27 @@ describe('rangeBetween and ancestorsWithin', () => {
+     expect(ancestorsWithin('/elsewhere/x', '/books')).toEqual([])
+   })
+ })
++
++describe('Windows drive paths', () => {
++  it('steps through drive folders with the same rules as POSIX ones', () => {
++    expect(parentPath('E:/Library/E/Books')).toBe('E:/Library/E')
++    expect(parentPath('E:/Library')).toBe('E:/')
++    expect(isInside('E:/Library/E/Books/Fiction', 'E:/Library/E/Books')).toBe(true)
++    expect(isInside('E:/Other/Books', 'E:/Library/E/Books')).toBe(false)
++    expect(ancestorsWithin('E:/Library/E/Books/Fiction', 'E:/Library')).toEqual(['E:/Library/E', 'E:/Library/E/Books'])
++  })
++
++  it('names drive rows and folder rows the way they are shown', () => {
++    expect(leafName('E:/Library/E/Books')).toBe('Books')
++    expect(leafName('E:/')).toBe('E:')
++    expect(leafName('/')).toBe('/')
++  })
++
++  it('tells drive folders apart the way it tells POSIX folders apart', () => {
++    expect(overlapStatus('E:/Books/Ebooks/Fiction', [{ id: 1, name: 'Novels', icon: 'BookOpen', folders: ['E:/Books/Ebooks'] }])).toMatchObject({
++      kind: 'overlap',
++      exact: false,
++    })
++    expect(isInside('E:/Books/EbooksX', 'E:/Books/Ebooks')).toBe(false)
++  })
++})
+diff --git a/client/src/features/library/composables/folder-picker/folder-picker-rules.ts b/client/src/features/library/composables/folder-picker/folder-picker-rules.ts
+index 6ede2d4..0c71257 100644
+--- a/client/src/features/library/composables/folder-picker/folder-picker-rules.ts
++++ b/client/src/features/library/composables/folder-picker/folder-picker-rules.ts
+@@ -41,7 +41,7 @@ export interface StatusContext {
+ export function isInside(path: string, parent: string): boolean {
+   const a = normalizeFolderPath(path)
+   const b = normalizeFolderPath(parent)
+-  return a !== b && (b === '/' ? a.startsWith('/') : a.startsWith(`${b}/`))
++  return a !== b && (b.endsWith('/') ? a.startsWith(b) : a.startsWith(`${b}/`))
+ }
+ 
+ export function isAtOrInside(path: string, parent: string): boolean {
+@@ -49,9 +49,17 @@ export function isAtOrInside(path: string, parent: string): boolean {
+ }
+ 
+ export function parentPath(path: string): string {
+-  const parts = normalizeFolderPath(path).split('/').filter(Boolean)
++  const normalized = normalizeFolderPath(path)
++  const parts = normalized.split('/').filter(Boolean)
+   parts.pop()
+-  return parts.length ? `/${parts.join('/')}` : '/'
++  if (parts.length === 0) {
++    // Nothing above a root: the parent of C:/ or / is the root itself.
++    return normalized.endsWith('/') ? normalized : '/'
++  }
++  // A drive path keeps its drive form: C:/Books -> C:/, never /C:. Only the drive root itself
++  // ends with a slash, like / on POSIX.
++  if (parts[0]!.endsWith(':')) return parts.length === 1 ? `${parts[0]}/` : parts.join('/')
++  return `/${parts.join('/')}`
+ }
+ 
+ /** Folders between `root` (exclusive) and `path` (exclusive), outermost first. */
+@@ -64,7 +72,10 @@ export function ancestorsWithin(path: string, root: string): string[] {
+ 
+ export function leafName(path: string): string {
+   const normalized = normalizeFolderPath(path)
+-  return normalized === '/' ? '/' : normalized.slice(normalized.lastIndexOf('/') + 1)
++  if (normalized === '/') return '/'
++  const stripped = normalized.replace(/\/+$/, '')
++  if (stripped === '' || /^[a-zA-Z]:$/.test(stripped)) return stripped === '' ? '/' : stripped
++  return stripped.slice(stripped.lastIndexOf('/') + 1)
+ }
+ 
+ /** Another library already reading this folder, a folder around it, or a folder inside it. */
+diff --git a/client/src/features/library/composables/useLibraryFolderSelection.ts b/client/src/features/library/composables/useLibraryFolderSelection.ts
+index a566c8f..a343ca4 100644
+--- a/client/src/features/library/composables/useLibraryFolderSelection.ts
++++ b/client/src/features/library/composables/useLibraryFolderSelection.ts
+@@ -1,6 +1,6 @@
+ import { ref } from 'vue'
+ import { i18n } from '@/i18n'
+-import { consolidateFolderPaths, coveringFolderPath, normalizeFolderPath } from './folder-paths'
++import { consolidateFolderPaths, coveringFolderPath, isAbsoluteFolderPath, normalizeFolderPath } from './folder-paths'
+ 
+ interface FolderSelectionOptions {
+   folders: () => string[]
+@@ -54,7 +54,7 @@ export function useLibraryFolderSelection(options: FolderSelectionOptions) {
+       manualError.value = i18n.global.t('library.creator.folders.errors.empty')
+       return
+     }
+-    if (!path.startsWith('/')) {
++    if (!isAbsoluteFolderPath(manualPath.value)) {
+       manualError.value = i18n.global.t('library.creator.folders.errors.notAbsolute')
+       return
+     }
+diff --git a/server/src/modules/library/library.service.test.ts b/server/src/modules/library/library.service.test.ts
+index 9e651b8..67011db 100644
+--- a/server/src/modules/library/library.service.test.ts
++++ b/server/src/modules/library/library.service.test.ts
+@@ -4,7 +4,7 @@ import { UpdateLibraryDto } from './dto/update-library.dto';
+ import { ReadingAttemptEventsService } from '../user-book-status/reading-attempt-events.service';
+ vi.mock('fs/promises', () => ({
+   readdir: vi.fn(),
+-  realpath: vi.fn(),
++  realpath: vi.fn(async (path: string) => path),
+   rm: vi.fn(),
+   stat: vi.fn(),
+ }));
+@@ -15,7 +15,7 @@ vi.mock('../scanner/lib/classify', () => ({
+ 
+ import { BadRequestException, ConflictException, ForbiddenException, InternalServerErrorException, NotFoundException } from '@nestjs/common';
+ import { EMPTY_CONTENT_FILTER_RULES, FOLDER_SERIES_REGEX_METADATA } from '@bookorbit/types';
+-import { readdir, rm, stat } from 'fs/promises';
++import { readdir, realpath, rm, stat } from 'fs/promises';
+ 
+ import { ACHIEVEMENT_EVENT_LIBRARY_CATALOG_CHANGED } from '../achievement/achievement-events.service';
+ import { isPrimaryFormat } from '../scanner/lib/classify';
+@@ -424,6 +424,18 @@ describe('LibraryService', () => {
+     expect(libraryRepo.insertFolders).not.toHaveBeenCalled();
+   });
+ 
++  it('create stores the real path of a folder reached through a drive link', async () => {
++    libraryRepo.findByName.mockResolvedValue([]);
++    libraryRepo.insert.mockResolvedValue([{ id: 5, name: 'Sci-Fi', icon: 'BookOpen' }]);
++    libraryRepo.insertFolders.mockResolvedValue([]);
++    pathPolicy.assertWithinBrowseRoot.mockResolvedValue('C:\\Library\\E\\Books');
++    (realpath as MockedFunction<typeof realpath>).mockResolvedValueOnce('E:\\Books');
++
++    await service.create({ name: 'Sci-Fi', icon: 'BookOpen', folders: ['C:\\Library\\E\\Books'] } as any);
++
++    expect(libraryRepo.insertFolders).toHaveBeenCalledWith([{ libraryId: 5, path: 'E:\\Books' }]);
++  });
++
+   it('create rejects missing icons', async () => {
+     libraryRepo.findByName.mockResolvedValue([]);
+ 
+@@ -505,6 +517,19 @@ describe('LibraryService', () => {
+       await expect(service.create({ name: 'New', icon: 'BookOpen', folders: ['/media/books2'] } as any)).resolves.toBeDefined();
+     });
+ 
++    it('detects overlapping Windows folders with backslashes and through drive links', async () => {
++      libraryRepo.findAllFolderPaths.mockResolvedValue([{ libraryId: 7, path: 'E:\\Книги', libraryName: 'Books' }]);
++      pathPolicy.assertWithinBrowseRoot.mockImplementation(async (p: string) => p);
++      (realpath as MockedFunction<typeof realpath>).mockResolvedValueOnce('E:\\Книги\\Фантастика');
++
++      await expect(
++        refusal(service.create({ name: 'New', icon: 'BookOpen', folders: ['C:\\BookOrbit\\data\\drives\\E\\Книги\\Фантастика'] } as any)),
++      ).resolves.toMatchObject({
++        errorCode: 'LIBRARY_FOLDER_OVERLAP',
++        errorMeta: { path: 'E:\\Книги\\Фантастика', overlapPath: 'E:\\Книги', overlapLibrary: 'Books' },
++      });
++    });
++
+     it('refuses an added folder that overlaps another folder of the same library before changing anything', async () => {
+       await expect(
+         refusal(service.update(3, { name: 'Renamed', folders: ['/media/audio', '/media/audio/podcasts', '/media/audio/books'] } as any)),
+diff --git a/server/src/modules/library/library.service.ts b/server/src/modules/library/library.service.ts
+index fd7036c..614512e 100644
+--- a/server/src/modules/library/library.service.ts
++++ b/server/src/modules/library/library.service.ts
+@@ -12,7 +12,7 @@ import {
+   NotFoundException,
+ } from '@nestjs/common';
+ import { ConfigService } from '@nestjs/config';
+-import { readdir, rm, stat } from 'fs/promises';
++import { readdir, realpath, rm, stat } from 'fs/promises';
+ import { join } from 'path';
+ 
+ import { DEFAULT_FORMAT_PRIORITY, resolveRegexMetadataConfig } from '@bookorbit/types';
+@@ -389,9 +389,10 @@ export class LibraryService {
+           }
+         }
+ 
++        const canonicalInputPath = await realpath(resolvedInputPath).catch(() => resolvedInputPath);
+         for (const existing of allFolderPaths) {
+           if (dto.libraryId !== undefined && existing.libraryId === dto.libraryId) continue;
+-          if (pathsOverlap(resolvedInputPath, existing.path)) {
++          if (pathsOverlap(canonicalInputPath, existing.path)) {
+             overlapLibrary = existing.libraryName;
+             break;
+           }
+@@ -537,7 +538,10 @@ export class LibraryService {
+ 
+   private async assertFolderPathsWithinBrowseRoot(paths: string[]): Promise<string[]> {
+     const resolved = await Promise.all(paths.map((path) => this.pathPolicy.assertWithinBrowseRoot(path)));
+-    return [...new Set(resolved)];
++    // Store the real path, not the one through a drive link: the portable folder can be moved to
++    // another drive, and the library has to keep working after that.
++    const canonical = await Promise.all(resolved.map((path) => realpath(path).catch(() => path)));
++    return [...new Set(canonical)];
+   }
+ 
+   /**
+@@ -650,7 +654,10 @@ function normalizeLibraryOrganizationMode<T extends Record<string, unknown>>(lib
+ }
+ 
+ function pathsOverlap(a: string, b: string): boolean {
+-  const normalize = (path: string) => (path.endsWith('/') ? path : `${path}/`);
++  const normalize = (path: string) => {
++    const slashed = (process.platform === 'win32' ? path.toLowerCase() : path).replace(/\\/g, '/');
++    return slashed.endsWith('/') ? slashed : `${slashed}/`;
++  };
+   const left = normalize(a);
+   const right = normalize(b);
+   return left.startsWith(right) || right.startsWith(left);
+diff --git a/server/src/modules/path/folder-walk.ts b/server/src/modules/path/folder-walk.ts
+index ab35b43..dd57a5f 100644
+--- a/server/src/modules/path/folder-walk.ts
++++ b/server/src/modules/path/folder-walk.ts
+@@ -1,4 +1,5 @@
+ import type { Dirent } from 'fs';
++import { statSync } from 'fs';
+ import { lstat, readdir, realpath } from 'fs/promises';
+ import { basename, dirname, extname, join, relative, sep } from 'path';
+ 
+@@ -61,6 +62,22 @@ export function isListableDirectory(entry: Dirent, fullPath: string): boolean {
+   return entry.isDirectory() && !entry.isSymbolicLink() && !entry.name.startsWith('.') && !isBlockedPath(fullPath);
+ }
+ 
++/**
++ * A folder the picker lists: a real directory, or a link to one. The portable Windows build links
++ * every local drive into the browse root, and those links have to be listed and opened like folders.
++ * Everywhere else a link is still refused, exactly as before.
++ */
++export function isListableDirectoryOrLink(entry: Dirent, fullPath: string): boolean {
++  if (entry.name.startsWith('.') || isBlockedPath(fullPath)) return false;
++  if (entry.isDirectory() && !entry.isSymbolicLink()) return true;
++  if (process.platform !== 'win32' || !entry.isSymbolicLink()) return false;
++  try {
++    return statSync(fullPath).isDirectory();
++  } catch {
++    return false;
++  }
++}
++
+ export interface WalkLimits {
+   /** Directory entries to read before stopping; the result is then a lower bound. */
+   maxEntries: number;
+@@ -231,7 +248,7 @@ export async function walkFolder(root: string, limits: WalkLimits): Promise<Walk
+ /** Whether `dir` holds at least one listable folder. */
+ export async function hasListableChild(dir: string): Promise<boolean> {
+   try {
+-    return (await readdir(dir, { withFileTypes: true })).some((entry) => isListableDirectory(entry, join(dir, entry.name)));
++    return (await readdir(dir, { withFileTypes: true })).some((entry) => isListableDirectoryOrLink(entry, join(dir, entry.name)));
+   } catch {
+     return false;
+   }
+diff --git a/server/src/modules/path/path-policy.service.test.ts b/server/src/modules/path/path-policy.service.test.ts
+index d1b6dea..e40d60f 100644
+--- a/server/src/modules/path/path-policy.service.test.ts
++++ b/server/src/modules/path/path-policy.service.test.ts
+@@ -9,6 +9,7 @@ describe('PathPolicyService', () => {
+   const tempRoots: string[] = [];
+ 
+   afterEach(async () => {
++    vi.restoreAllMocks();
+     await Promise.all(tempRoots.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+   });
+ 
+@@ -99,6 +100,30 @@ describe('PathPolicyService', () => {
+     await expect(service.getCanonicalAppDataPath()).resolves.toBeNull();
+   });
+ 
++  it('on Windows allows folders reached through direct drive links in the browse root while rejecting nested escape links', async () => {
++    const root = await makeTempRoot();
++    const otherDrive = await makeTempRoot();
++    const unrelated = await makeTempRoot();
++    await mkdir(join(otherDrive, 'Books'), { recursive: true });
++    await mkdir(join(root, 'sub'), { recursive: true });
++    await symlink(otherDrive, join(root, 'E'));
++    await symlink(unrelated, join(root, 'sub', 'escape'));
++
++    if (process.platform !== 'win32') {
++      const posixService = makeService(root);
++      await expect(posixService.isWithinBrowseRoot(join(root, 'E', 'Books'))).resolves.toBe(false);
++      await expect(posixService.isWithinBrowseRoot(join(otherDrive, 'Books'))).resolves.toBe(false);
++    }
++
++    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
++    const winService = makeService(root);
++    await expect(winService.isWithinBrowseRoot(join(root, 'E', 'Books'))).resolves.toBe(true);
++    await expect(winService.isWithinBrowseRoot(join(otherDrive, 'Books'))).resolves.toBe(true);
++    await expect(winService.isWithinBrowseRoot(join(otherDrive, 'Books', 'NewFolder'))).resolves.toBe(true);
++    await expect(winService.isWithinBrowseRoot(unrelated)).resolves.toBe(false);
++    await expect(winService.isWithinBrowseRoot(join(root, 'sub', 'escape'))).resolves.toBe(false);
++  });
++
+   async function makeTempRoot(): Promise<string> {
+     const path = await mkdtemp(join(tmpdir(), 'bookorbit-path-policy-'));
+     tempRoots.push(path);
+diff --git a/server/src/modules/path/path-policy.service.ts b/server/src/modules/path/path-policy.service.ts
+index 44f1787..061e3e9 100644
+--- a/server/src/modules/path/path-policy.service.ts
++++ b/server/src/modules/path/path-policy.service.ts
+@@ -1,6 +1,6 @@
+ import type { ConfigType } from '@nestjs/config';
+ import { BadRequestException, ForbiddenException, Inject, Injectable } from '@nestjs/common';
+-import { realpath } from 'fs/promises';
++import { lstat, readdir, realpath } from 'fs/promises';
+ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+ 
+ import { storageConfig } from '../../config/config';
+@@ -13,6 +13,7 @@ export class PathPolicyService {
+   private readonly appDataPath: string | null;
+   private canonicalBrowseRootPromise: Promise<string> | null = null;
+   private canonicalAppDataPathPromise: Promise<string | null> | null = null;
++  private allowedBrowseRootsPromise: Promise<string[]> | null = null;
+ 
+   constructor(@Inject(storageConfig.KEY) storage: ConfigType<typeof storageConfig>) {
+     this.browseRoot = resolve(storage.libraryBrowseRoot);
+@@ -54,7 +55,19 @@ export class PathPolicyService {
+   async isWithinBrowseRoot(rawPath: string): Promise<boolean> {
+     if (typeof rawPath !== 'string' || rawPath.length > MAX_BROWSE_PATH_LENGTH) return false;
+ 
+-    return this.isWithinRoot(rawPath, this.browseRoot, await this.getCanonicalBrowseRoot());
++    const resolvedPath = resolve(rawPath);
++    // Fails closed: a path that cannot be canonicalized safely (a symlink loop, a path with no
++    // readable ancestor) is rejected rather than taken at face value.
++    const canonicalPath = await canonicalizeForBrowseCheck(resolvedPath);
++    if (canonicalPath === null) return false;
++    const roots = await this.getAllowedBrowseRoots();
++    // A folder on another drive, reached through a link under the browse root (or named by its
++    // real path): the portable Windows build links every local drive into the browse root.
++    if (roots.slice(1).some((root) => isPathWithin(canonicalPath, root))) return true;
++    // Otherwise the path has to sit inside the browse root, as before.
++    const lexicalRelativePath = relative(this.browseRoot, resolvedPath);
++    if (lexicalRelativePath === '..' || lexicalRelativePath.startsWith(`..${sep}`) || isAbsolute(lexicalRelativePath)) return false;
++    return isPathWithin(canonicalPath, roots[0]);
+   }
+ 
+   async assertWithinRoot(rawPath: string, rawRoot: string): Promise<string> {
+@@ -105,6 +118,66 @@ export class PathPolicyService {
+     this.canonicalBrowseRootPromise ??= canonicalizeWithExistingAncestor(this.browseRoot);
+     return this.canonicalBrowseRootPromise;
+   }
++
++  /**
++   * Folders a library folder may sit in: the browse root itself, plus the targets of the links
++   * (junctions) placed directly under it. The portable Windows build puts one link per local
++   * drive there, so books can live on any drive while the picker still starts in one place.
++   * On other platforms there are no such links and this is just the browse root.
++   */
++  private getAllowedBrowseRoots(): Promise<string[]> {
++    this.allowedBrowseRootsPromise ??= (async () => {
++      const roots = [await this.getCanonicalBrowseRoot()];
++      if (process.platform !== 'win32') return roots;
++      let entries;
++      try {
++        entries = await readdir(this.browseRoot, { withFileTypes: true });
++      } catch {
++        return roots;
++      }
++      for (const entry of entries) {
++        if (!entry.isSymbolicLink()) continue;
++        try {
++          const target = await realpath(join(this.browseRoot, entry.name));
++          if ((await lstat(target)).isDirectory() && !roots.includes(target)) roots.push(target);
++        } catch {
++          // A link whose target is gone adds nothing.
++        }
++      }
++      return roots;
++    })();
++    return this.allowedBrowseRootsPromise;
++  }
++}
++
++function isPathWithin(path: string, root: string): boolean {
++  const relativePath = relative(root, path);
++  return relativePath === '' || (!relativePath.startsWith(`..${sep}`) && relativePath !== '..' && !isAbsolute(relativePath));
++}
++
++/**
++ * Like `canonicalizeWithExistingAncestor`, but fails closed: if no ancestor can be canonicalized
++ * (a symlink loop, an unreadable component), the path is rejected instead of trusted.
++ */
++async function canonicalizeForBrowseCheck(resolvedPath: string): Promise<string | null> {
++  const suffixSegments: string[] = [];
++  let current = resolvedPath;
++
++  while (true) {
++    try {
++      const canonical = await realpath(current);
++      return suffixSegments.reduceRight((built, segment) => join(built, segment), canonical);
++    } catch (error) {
++      const code = getErrorCode(error);
++      if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
++    }
++
++    const parent = dirname(current);
++    if (parent === current) return null;
++
++    suffixSegments.push(basename(current));
++    current = parent;
++  }
+ }
+ 
+ async function canonicalizeWithExistingAncestor(resolvedPath: string): Promise<string> {
+diff --git a/server/src/modules/path/path.service.folders.test.ts b/server/src/modules/path/path.service.folders.test.ts
+index 09fa9a1..a859c1f 100644
+--- a/server/src/modules/path/path.service.folders.test.ts
++++ b/server/src/modules/path/path.service.folders.test.ts
+@@ -35,6 +35,7 @@ describe('PathService folder picker routes', () => {
+   });
+ 
+   afterEach(async () => {
++    vi.restoreAllMocks();
+     await chmod(join(root, 'books'), 0o755).catch(() => undefined);
+     await rm(root, { recursive: true, force: true });
+   });
+@@ -187,4 +188,31 @@ describe('PathService folder picker routes', () => {
+       await expect(service.getPlaces()).resolves.toMatchObject({ appDataPath: null });
+     });
+   });
++
++  describe('Windows drive links', () => {
++    it('lists, opens, searches and creates folders through a drive link on Windows', async () => {
++      const otherDrive = await mkdtemp(join(tmpdir(), 'other-drive-'));
++      try {
++        await mkdir(join(otherDrive, 'SciFi'), { recursive: true });
++        await symlink(otherDrive, join(root, 'E'));
++        vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
++        (pathPolicy as Record<string, unknown>).assertWithinBrowseRoot = vi.fn().mockResolvedValue(undefined);
++
++        const rootListing = await service.listFolder(root);
++        expect(rootListing.entries.map((entry) => entry.name)).toContain('E');
++
++        const driveListing = await service.listFolder(join(root, 'E'));
++        expect(driveListing.state).toBe('ok');
++        expect(driveListing.entries.map((entry) => entry.name)).toEqual(['SciFi']);
++
++        const found = await service.searchFolders('scifi', root);
++        expect(found.results).toContain(join(root, 'E', 'SciFi'));
++
++        const created = await service.createDirectory(join(root, 'E'), 'Fantasy');
++        expect(created).toEqual({ name: 'Fantasy', path: join(root, 'E', 'Fantasy') });
++      } finally {
++        await rm(otherDrive, { recursive: true, force: true });
++      }
++    });
++  });
+ });
+diff --git a/server/src/modules/path/path.service.ts b/server/src/modules/path/path.service.ts
+index 0d8b3da..7291f37 100644
+--- a/server/src/modules/path/path.service.ts
++++ b/server/src/modules/path/path.service.ts
+@@ -27,7 +27,7 @@ import {
+   isBlockedPath,
+   isBlockedTarget,
+   isInsideOrAt,
+-  isListableDirectory,
++  isListableDirectoryOrLink,
+   mapLimit,
+   realTarget,
+   stateForError,
+@@ -63,25 +63,21 @@ export class PathService {
+   }
+ 
+   async listDirectories(rawPath?: string): Promise<DirectoryEntry[]> {
+-    const browseRoot = resolve(this.pathPolicy.getBrowseRoot());
+     const resolved = resolve(await this.pathPolicy.resolveBrowsePath(rawPath));
+-    const relativePath = relative(browseRoot, resolved);
+-    if (relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) return [];
+ 
+     if (await this.isBlocked(resolved)) {
+       return [];
+     }
+     try {
+       const rootStat = await lstat(resolved);
+-      if (rootStat.isSymbolicLink()) return [];
++      if (rootStat.isSymbolicLink() && !(await isDirectoryThroughLink(resolved))) return [];
+ 
+       const entries = await readdir(resolved, { withFileTypes: true });
+       const dirs: DirectoryEntry[] = [];
+       for (const entry of entries) {
+-        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+         if (entry.name.startsWith('.')) continue;
+         const full = join(resolved, entry.name);
+-        dirs.push({ name: entry.name, path: full });
++        if (isListableDirectoryOrLink(entry, full)) dirs.push({ name: entry.name, path: full });
+       }
+       return dirs.sort((a, b) => a.name.localeCompare(b.name));
+     } catch {
+@@ -91,12 +87,7 @@ export class PathService {
+ 
+   async createDirectory(rawParent: string, rawName: string): Promise<CreateFolderResult> {
+     const name = this.assertSafeName(rawName);
+-    const browseRoot = resolve(this.pathPolicy.getBrowseRoot());
+     const parent = resolve(await this.pathPolicy.resolveBrowsePath(rawParent));
+-    const relativeParent = relative(browseRoot, parent);
+-    if (relativeParent === '..' || relativeParent.startsWith(`..${sep}`) || isAbsolute(relativeParent)) {
+-      throw new ForbiddenException('Cannot create a folder outside the configured library browse root');
+-    }
+ 
+     if (await this.isBlocked(parent)) {
+       throw new ForbiddenException('Cannot create a folder in this location');
+@@ -106,8 +97,13 @@ export class PathService {
+     this.logger.log(`[path.create_folder] [start] parentPath="${sanitizeLogValue(parent)}" name="${sanitizeLogValue(name)}" - create folder started`);
+     try {
+       const parentStat = await lstat(parent);
+-      if (parentStat.isSymbolicLink()) throw new ForbiddenException('Cannot create a folder under a symbolic link');
+-      if (!parentStat.isDirectory()) throw new BadRequestException('Parent path is not a directory');
++      if (parentStat.isSymbolicLink()) {
++        if (!(await isDirectoryThroughLink(parent))) {
++          throw new ForbiddenException('Cannot create a folder under a symbolic link');
++        }
++      } else if (!parentStat.isDirectory()) {
++        throw new BadRequestException('Parent path is not a directory');
++      }
+ 
+       const target = join(parent, name);
+       const resolvedTarget = resolve(target);
+@@ -144,9 +140,12 @@ export class PathService {
+     let realDir: string;
+     try {
+       const rootStat = await lstat(resolved);
+-      if (rootStat.isSymbolicLink()) return blocked;
+-      if (!rootStat.isDirectory()) return { ...blocked, state: 'missing' };
+-      parentDev = rootStat.dev;
++      if (rootStat.isSymbolicLink()) {
++        if (!(await isDirectoryThroughLink(resolved))) return blocked;
++      } else if (!rootStat.isDirectory()) {
++        return { ...blocked, state: 'missing' };
++      }
++      parentDev = (rootStat.isSymbolicLink() ? await stat(resolved) : rootStat).dev;
+       dirents = await readdir(resolved, { withFileTypes: true });
+       realDir = await realpath(resolved);
+     } catch (error) {
+@@ -159,7 +158,7 @@ export class PathService {
+     const isAppData = (full: string, name: string) =>
+       (!!rawAppData && isInsideOrAt(full, rawAppData)) ||
+       (!!appDataPath && (isInsideOrAt(full, appDataPath) || isInsideOrAt(join(realDir, name), appDataPath)));
+-    const listable = dirents.filter((entry) => isListableDirectory(entry, join(resolved, entry.name)) && !isBlockedPath(join(realDir, entry.name)));
++    const listable = dirents.filter((entry) => isListableDirectoryOrLink(entry, join(resolved, entry.name)) && !isBlockedPath(join(realDir, entry.name)));
+     const truncated = listable.length > LISTING_MAX_ENTRIES;
+     const dirs = truncated ? listable.sort((a, b) => a.name.localeCompare(b.name)).slice(0, LISTING_MAX_ENTRIES) : listable;
+     // A folder of thousands of author folders is listed by name alone: no per-child stat or peek.
+@@ -214,7 +213,7 @@ export class PathService {
+         for (const entry of dirents) {
+           const full = join(dir, entry.name);
+           const childReal = join(real, entry.name);
+-          if (!isListableDirectory(entry, full) || isBlockedPath(childReal)) continue;
++          if (!isListableDirectoryOrLink(entry, full) || isBlockedPath(childReal)) continue;
+           if (!includeSystem && dir === sep && SYSTEM_FOLDERS.has(entry.name)) continue;
+           if (fold(entry.name).includes(needle)) {
+             results.push(full);
+@@ -267,7 +266,7 @@ export class PathService {
+         return;
+       }
+       dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+-      const dirs = dirents.filter((entry) => isListableDirectory(entry, join(dir, entry.name)) && !(dir === sep && SYSTEM_FOLDERS.has(entry.name)));
++      const dirs = dirents.filter((entry) => isListableDirectoryOrLink(entry, join(dir, entry.name)) && !(dir === sep && SYSTEM_FOLDERS.has(entry.name)));
+       for (const entry of dirs.slice(0, MOUNT_SCAN_FOLDERS_PER_LEVEL)) {
+         if (stats++ >= MOUNT_SCAN_MAX_STATS) return;
+         const full = join(dir, entry.name);
+@@ -326,6 +325,18 @@ export class PathService {
+   }
+ }
+ 
++/** A link (a drive junction in the portable build) that leads to a folder is still a folder. */
++async function isDirectoryThroughLink(path: string): Promise<boolean> {
++  // Only the portable Windows build links drives into the browse root; elsewhere a linked folder
++  // stays refused, as before.
++  if (process.platform !== 'win32') return false;
++  try {
++    return (await stat(path)).isDirectory();
++  } catch {
++    return false;
++  }
++}
++
+ function getErrorCode(error: unknown): string | undefined {
+   if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
+   const code = (error as { code?: unknown }).code;

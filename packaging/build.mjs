@@ -44,6 +44,8 @@ async function inputFingerprint(sources) {
   for (const file of ['build.mjs', 'lib/app.mjs', 'lib/runtime.mjs', 'lib/util.mjs', 'lib/pe.mjs']) {
     parts.push(await hashFile(path.join(PACKAGING, file)));
   }
+  // The patches change the built application, so they are part of the fingerprint too.
+  for (const entry of sources.patches ?? []) parts.push(await hashFile(path.join(PACKAGING, entry.file)));
   const { createHash } = await import('node:crypto');
   return createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 20);
 }

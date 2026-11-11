@@ -7,6 +7,17 @@
     "commit": "6f8f5f4818eb737dc4d78fc5b5294fc3adb26860"
   },
 
+  "//patches": "Applied to the pinned upstream checkout before the build; every file is verified by sha256 and a marker string. The patch lets the folder picker reach folders on other drives through per-drive links (junctions) placed in the library browse root, stores the real path of a library folder, and teaches the web client Windows drive paths.",
+  "patches": [
+    {
+      "file": "patches/bookorbit-windows-drives.patch",
+      "sha256": "8857ac3ccbd4493d6015e5a6286695e51f0165b1ca4320f97284a01dec31da22",
+      "marker": "server/src/modules/path/path-policy.service.ts:canonicalizeForBrowseCheck",
+      "appliedTo": "6f8f5f4818eb737dc4d78fc5b5294fc3adb26860",
+      "description": "Adds the books on other drives capability (see packaging/patches/README.md)."
+    }
+  ],
+
   "node": {
     "version": "26.12.1",
     "url": "https://nodejs.org/dist/v26.12.1/win-x64/node.exe",
