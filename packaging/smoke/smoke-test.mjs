@@ -1081,8 +1081,18 @@ async function main() {
         if (otherLibraryId && fixtures.otherDrive) {
           const otherBooks = await listBooks(otherLibraryId);
           expect(otherBooks.length === 2, `other-drive library has ${otherBooks.length} books after update, expected 2`);
-          const browse = await api('GET', `/paths?path=${encodeURIComponent(fixtures.otherDrive.driveLetter)}`);
-          expect(browse.status === 200, `browsing ${fixtures.otherDrive.driveRoot} after update failed: HTTP ${browse.status}`);
+          const browse = await api('GET', '/path/listing');
+          const names = (browse.json?.entries ?? []).map((entry) => entry.name);
+          expect(
+            browse.status === 200 && browse.json?.state === 'ok' && names.includes(fixtures.otherDrive.letter),
+            `browsing drives after update failed: HTTP ${browse.status} (${names.join(', ')})`,
+          );
+          const otherEpub = otherBooks.find((candidate) => candidate.title === fixtures.otherDrive.epub.title);
+          const otherDownload = await fetchBytes(`/books/files/${otherEpub.files[0].id}/download`);
+          expect(
+            otherDownload.status === 200 && otherDownload.bytes.length === fixtures.otherDrive.epub.size,
+            `other-drive book download after update failed: HTTP ${otherDownload.status}`,
+          );
         }
         await stopWithCommand();
         return `updated running v3.7.0-portable.0 -> ${updatedInfo.packageRevision} (${autoBackups[0]}), all books and multi-drive library intact`;
