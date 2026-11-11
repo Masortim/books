@@ -32,7 +32,7 @@ function collectLicenses(licensesDir, name, sourceDirs, extraFiles = []) {
     count++;
   };
   for (const dir of sourceDirs) {
-    for (const file of listFiles(dir, (entry) => /^(licen[cs]e|copying|copyright|notice|readme|authors|server_license|commandlinetools_license)/i.test(entry))) take(path.join(dir, file));
+    for (const file of listFiles(dir, (entry) => /^(licen[cs]e|copying|copyright|notice|readme|authors|server_license|commandlinetools)/i.test(entry))) take(path.join(dir, file));
   }
   for (const file of extraFiles) take(file);
   return count;

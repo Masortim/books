@@ -79,10 +79,13 @@ SHA-256  ${pkg.sha256}
 const notesFile = path.join(work, 'release-notes.md');
 fs.writeFileSync(notesFile, notes);
 const args = ['release', 'create', tag, pkg.zip, pkg.checksumFile, '--title', `BookOrbit ${version} — портативная сборка для Windows (${tag})`, '--notes-file', notesFile];
+// A draft is visible to the repository's maintainers only and creates no tag: used to rehearse publishing.
+const draft = process.env.BO_RELEASE_DRAFT === '1';
+if (draft) args.push('--draft');
 if (process.env.GITHUB_SHA) args.push('--target', process.env.GITHUB_SHA);
 if (repository) args.push('--repo', repository);
 await gh(args);
-log(`released ${tag}: ${pkg.zipName} (${formatBytes(pkg.size)})`);
+log(`${draft ? 'drafted' : 'released'} ${tag}: ${pkg.zipName} (${formatBytes(pkg.size)})`);
 if (process.env.GITHUB_STEP_SUMMARY) {
   fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n### Release\n\nPublished \`${tag}\` with \`${pkg.zipName}\`.\n`);
 }

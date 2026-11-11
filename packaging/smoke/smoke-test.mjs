@@ -688,16 +688,17 @@ async function main() {
 
     // New books still arrive, covers of PDF and DjVu still render: the helper programs get usable paths.
     if (tools.poppler) {
-      const extra = writeFixture('Документы/Второй документ.pdf', makePdf({ title: 'Второй документ', author: 'Иван Тестов' }));
+      // Its own folder: BookOrbit treats a folder as one book.
+      const extra = writeFixture('Новые поступления/Второй документ.pdf', makePdf({ title: 'Второй документ', author: 'Иван Тестов' }));
       await api('POST', `/scanner/libraries/${libraryId}/scan`);
       const begin = Date.now();
       let found = null;
-      while (!found && Date.now() - begin < 120000) {
+      while (!found?.hasCover && Date.now() - begin < 120000) {
         await sleep(1500);
         found = (await listBooks(libraryId)).find((book) => book.title === 'Второй документ');
-        if (found && !found.hasCover) found = null;
       }
-      expect(found, `the PDF added after the move (${extra.file}) did not get a cover`);
+      expect(found, `the PDF added after the move (${extra.file}) was not picked up by a rescan`);
+      expect(found.hasCover, 'the PDF added after the move has no cover: pdftoppm failed with the temporary folder of the moved application');
     }
     if (fixtures.djvu) {
       const fileId = byTitle(fixtures.djvu.title).files[0].id;

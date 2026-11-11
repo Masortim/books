@@ -101,3 +101,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node packaging/release.mjs
+
+      - name: Rehearse the release as a draft # TEMP(dev)
+        if: github.ref != 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BO_RELEASE_DRAFT: '1'
+        run: node packaging/release.mjs
