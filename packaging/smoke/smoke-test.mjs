@@ -437,7 +437,7 @@ async function startInOwnWindow() {
   ownWindowUsed = true;
   const offset = launcherLogSize();
   const begin = Date.now();
-  const started = await run(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', path.join(root, 'Start-BookOrbit.cmd')], { cwd: os.tmpdir(), timeoutMs: 60000 });
+  const started = await run(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', path.join(root, 'Start-BookOrbit.cmd')], { cwd: os.tmpdir(), timeoutMs: 60000, env: { ...process.env, BOOKORBIT_AUTO_UPDATE: '0' } });
   expect(started.code === 0, `Start-BookOrbit.cmd exited with ${started.code}: ${started.output.slice(-300)}`);
   for (;;) {
     const lock = readLock();
