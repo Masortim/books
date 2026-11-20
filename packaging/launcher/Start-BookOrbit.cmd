@@ -4,6 +4,17 @@ setlocal
 if not exist "%~dp0runtime\node\node.exe" goto notextracted
 if not "%~1"=="" goto direct
 
+rem Run the updater outside runtime so Windows can replace its files.
+if /i "%BOOKORBIT_AUTO_UPDATE%"=="0" goto launch
+set "UPD_DIR=%TEMP%\bookorbit-autoupdate-%RANDOM%%RANDOM%"
+mkdir "%UPD_DIR%" 2>nul || goto launch
+copy /y "%~dp0runtime\node\node.exe" "%UPD_DIR%\node.exe" >nul
+copy /y "%~dp0runtime\launcher\launcher.mjs" "%UPD_DIR%\launcher.mjs" >nul
+set "NODE_USE_SYSTEM_CA=1"
+rem Keep this on one line: the updater can replace this batch file while it runs.
+"%UPD_DIR%\node.exe" "%UPD_DIR%\launcher.mjs" --root "%~dp0." --auto-update & rd /s /q "%UPD_DIR%" 2>nul & start "BookOrbit" "%~dp0runtime\node\node.exe" "%~dp0runtime\launcher\launcher.mjs" --pause-on-error & exit /b 0
+
+:launch
 rem Double-click: a separate window, so that Ctrl+C stops BookOrbit cleanly
 rem without the "Terminate batch job (Y/N)?" question.
 start "BookOrbit" "%~dp0runtime\node\node.exe" "%~dp0runtime\launcher\launcher.mjs" --pause-on-error

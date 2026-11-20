@@ -244,6 +244,15 @@ test('self-update: refuses archives missing portable mods or incompatible Postgr
       /модификац|modifications/i,
     );
 
+    const unrelatedModsStage = path.join(scratch, 'unrelated-mods');
+    createFakeBundle(unrelatedModsStage, {
+      version: 'v3.8.0', revision: 'v3.8.0-portable.13', mods: [{ id: 'other-mod' }],
+    });
+    assert.throws(
+      () => applyPortableUpdate({ targetRoot: installDir, stagedDir: unrelatedModsStage }),
+      /модификац|modifications/i,
+    );
+
     // 2. Archive with incompatible PostgreSQL major version is rejected before touching files.
     const pgMismatchStage = path.join(scratch, 'pg19');
     createFakeBundle(pgMismatchStage, { version: 'v3.8.0', revision: 'v3.8.0-portable.13', postgresMajor: 19 });

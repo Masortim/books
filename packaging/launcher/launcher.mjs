@@ -1858,6 +1858,10 @@ export function applyPortableUpdate({ targetRoot, stagedDir, allowUnmodified = f
   }
 
   const previousInfo = readJson(path.join(root, 'build-info.json')) ?? {};
+  const nextModIds = new Set((Array.isArray(nextInfo.mods) ? nextInfo.mods : []).map((mod) => mod?.id));
+  if (Array.isArray(previousInfo.mods) && previousInfo.mods.some((mod) => mod?.id && !nextModIds.has(mod.id))) {
+    throw new LauncherError(t('updateMissingMods'));
+  }
   const tmpDir = path.join(root, 'data', 'tmp');
   fs.mkdirSync(tmpDir, { recursive: true });
 
@@ -1976,11 +1980,12 @@ function parseChecksumText(text) {
   return match ? match[1].toLowerCase() : null;
 }
 
-async function updateMain({ source, force, checkOnly }) {
+async function updateMain({ source, force, checkOnly, automatic = false }) {
   ensureFolders();
   const config = await loadConfig();
   lang = detectLanguage(config.values.get('LAUNCHER_LANG'));
 
+  if (automatic && lockOwnerAlive(readLock())) return 0;
   const currentInfo = readJson(FILE.buildInfo) ?? {};
   say(t('updateCurrent', currentInfo.appVersion ?? 'Local build', currentInfo.packageRevision));
 
@@ -2009,6 +2014,9 @@ async function updateMain({ source, force, checkOnly }) {
           throw new LauncherError(t('updateInvalidArchive', `no portable .zip asset found in release ${latestTag}`));
         }
         const shaAsset = assets.find((item) => item.name === `${zipAsset.name}.sha256`);
+        if (!shaAsset?.browser_download_url) {
+          throw new LauncherError(t('updateInvalidArchive', 'release checksum is missing'));
+        }
         downloadedDir = path.join(DIR.tmp, `update-dl-${process.pid}-${Date.now()}`);
         zipPath = path.join(downloadedDir, zipAsset.name);
         say(t('updateDownloading', zipAsset.name));
@@ -2017,6 +2025,7 @@ async function updateMain({ source, force, checkOnly }) {
           const shaFile = `${zipPath}.sha256`;
           await downloadToFile(shaAsset.browser_download_url, shaFile);
           expectedSha256 = parseChecksumText(fs.readFileSync(shaFile, 'utf8'));
+          if (!expectedSha256) throw new LauncherError(t('updateInvalidArchive', 'invalid release checksum'));
         }
       } else {
         if (checkOnly) return 0;
@@ -2045,12 +2054,15 @@ async function updateMain({ source, force, checkOnly }) {
       say(t('updateExtracting'));
       await extractZipToDir(zipPath, stageDir);
 
-      // If BookOrbit is currently running, save a database backup and stop it cleanly first.
-      if (lockOwnerAlive(readLock())) {
+      const running = lockOwnerAlive(readLock());
+      if (automatic && running) return 0;
+      if (clusterExists()) {
         say(t('updateBackingUp'));
         fs.mkdirSync(DIR.backups, { recursive: true });
         const preBackup = path.join(DIR.backups, `before-update-${timestamp()}.dump`);
         await backupMain(preBackup);
+      }
+      if (running) {
         const stopCode = await stopMain();
         if (stopCode !== 0) throw new LauncherError(t('stopTimeout'));
       } else {
@@ -2118,6 +2130,8 @@ function parseArguments(argv) {
     } else if (arg === '--update') {
       options.command = 'update';
       options.value = takeValue();
+    } else if (arg === '--auto-update') {
+      options.command = 'auto-update';
     } else if (arg === '--check-update') {
       options.command = 'check-update';
     } else if (arg === '--watchdog') {
@@ -2173,6 +2187,7 @@ async function main() {
     else if (options.command === 'backup') code = await backupMain(options.value);
     else if (options.command === 'restore') code = await restoreMain(options.value);
     else if (options.command === 'update') code = await updateMain({ source: options.value, force: options.force, checkOnly: false });
+    else if (options.command === 'auto-update') code = await updateMain({ automatic: true });
     else if (options.command === 'check-update') code = await updateMain({ source: null, force: options.force, checkOnly: true });
     else code = await startMain(options);
     if (options.pauseOnFinish) await pauseBeforeClosing(options);
