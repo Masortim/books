@@ -248,6 +248,25 @@ function appendModifiedVersionNotice(file, { upstream, patches }) {
   fs.appendFileSync(file, lines.join('\n'));
 }
 
+/** A cache hit must match the freshly prepared source, not just the build inputs. */
+export async function cachedAppMatchesUpstream(appDir, cachedApp, upstream) {
+  if (!cachedApp || cachedApp.commit !== upstream.commit) return false;
+  const patches = upstream.patches ?? [];
+  const cachedPatches = cachedApp.patches ?? [];
+  if (cachedPatches.length !== patches.length) return false;
+  for (const { file, sha256 } of patches) {
+    const name = path.basename(file);
+    if (!cachedPatches.some((entry) => entry.file === name && entry.sha256 === sha256)) return false;
+    try {
+      if (await hashFile(path.join(appDir, 'patches', name)) !== sha256) return false;
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false;
+      throw error;
+    }
+  }
+  return true;
+}
+
 /** Installs dependencies, builds server and web client, and assembles `<work>/app`. */
 export async function buildApp(ctx, upstream, toolchain) {
   const src = ctx.paths.upstream;

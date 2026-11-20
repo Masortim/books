@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { buildApp, fetchUpstream, setupToolchain } from './lib/app.mjs';
+import { buildApp, cachedAppMatchesUpstream, fetchUpstream, setupToolchain } from './lib/app.mjs';
 import { assembleBundle, packageBundle, verifyBundle } from './lib/bundle.mjs';
 import { writeReport } from './lib/report.mjs';
 import { buildRuntime } from './lib/runtime.mjs';
@@ -128,11 +128,15 @@ async function main() {
     },
     app: async () => {
       const marker = path.join(ctx.paths.app, '.complete');
-      if (!options.force && fs.existsSync(marker) && fs.readFileSync(marker, 'utf8').trim() === fingerprint && state.app) {
-        log('app: restored from cache, not rebuilding');
-        return;
+      const upstream = need('upstream', 'upstream');
+      if (!options.force && fs.existsSync(marker) && fs.readFileSync(marker, 'utf8').trim() === fingerprint) {
+        if (await cachedAppMatchesUpstream(ctx.paths.app, state.app, upstream)) {
+          log('app: restored from cache, not rebuilding');
+          return;
+        }
+        log('app: cached source or patch checksum differs; rebuilding');
       }
-      state.app = await buildApp(ctx, need('upstream', 'upstream'), need('toolchain', 'toolchain'));
+      state.app = await buildApp(ctx, upstream, need('toolchain', 'toolchain'));
       fs.writeFileSync(marker, fingerprint);
     },
     runtime: async () => {
