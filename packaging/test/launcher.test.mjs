@@ -16,6 +16,8 @@ import {
   parsePortableReleaseTag,
   removeDriveLinks,
 } from '../launcher/launcher.mjs';
+import { cachedAppMatchesUpstream } from '../lib/app.mjs';
+import { hashFile } from '../lib/util.mjs';
 import { renderNotices, renderReadme } from '../lib/docs.mjs';
 import { addImport, replaceBraceBlock, writeStandaloneFile } from '../mods/helpers.mjs';
 
@@ -327,4 +329,21 @@ test('mods engine: survives upstream import additions and line shifts without di
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+
+test('app cache: requires matching upstream commit, patch metadata and patch bytes', async (t) => {
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-app-cache-'));
+  t.after(() => fs.rmSync(app, { recursive: true, force: true }));
+  const patch = path.join(app, 'patches', 'bookorbit-portable.patch');
+  fs.mkdirSync(path.dirname(patch));
+  fs.writeFileSync(patch, 'current portable diff\n');
+  const upstream = { commit: 'current', patches: [{ file: path.basename(patch), sha256: await hashFile(patch) }] };
+  assert.equal(await cachedAppMatchesUpstream(app, upstream, upstream), true);
+  assert.equal(await cachedAppMatchesUpstream(app, { ...upstream, commit: 'old' }, upstream), false);
+  assert.equal(await cachedAppMatchesUpstream(app, { ...upstream, patches: [] }, upstream), false);
+  fs.writeFileSync(patch, 'stale portable diff\n');
+  assert.equal(await cachedAppMatchesUpstream(app, upstream, upstream), false);
+  fs.rmSync(patch);
+  assert.equal(await cachedAppMatchesUpstream(app, upstream, upstream), false);
 });
