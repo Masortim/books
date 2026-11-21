@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import test from 'node:test';
 
@@ -346,4 +347,50 @@ test('app cache: requires matching upstream commit, patch metadata and patch byt
   assert.equal(await cachedAppMatchesUpstream(app, upstream, upstream), false);
   fs.rmSync(patch);
   assert.equal(await cachedAppMatchesUpstream(app, upstream, upstream), false);
+});
+
+// A private packaging repository answers 404 (not 403) to an unauthenticated request for
+// releases/latest. Startup must then continue into the installed build instead of failing.
+function makeFetchStub(status) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-fetch-stub-'));
+  const file = path.join(dir, 'stub.mjs');
+  fs.writeFileSync(
+    file,
+    `globalThis.fetch = async () => new Response(${JSON.stringify('{"message":"Not Found"}')}, { status: ${status}, headers: { 'content-type': 'application/json' } });\n`,
+  );
+  return { dir, file, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
+function runLauncher(args, stub) {
+  const launcher = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', 'launcher', 'launcher.mjs');
+  const nodeArgs = stub ? ['--import', `file://${stub.file.replace(/\\/g, '/')}`, launcher, ...args] : [launcher, ...args];
+  const result = spawnSync(process.execPath, [...nodeArgs, '--no-pause'], { encoding: 'utf8', timeout: 60000 });
+  return { code: result.status, output: `${result.stdout ?? ''}${result.stderr ?? ''}` };
+}
+
+function privateRepoRoot(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-private-repo-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'build-info.json'), JSON.stringify({ appVersion: '3.9.0', packageRevision: 'v3.9.0-portable.1' }));
+  return root;
+}
+
+for (const status of [404, 401]) {
+  test(`update: unauthenticated ${status} from a private repository stops startup cleanly`, (t) => {
+    const stub = makeFetchStub(status);
+    t.after(stub.cleanup);
+    const { code, output } = runLauncher(['--root', privateRepoRoot(t), '--auto-update'], stub);
+    assert.equal(code, 0, output);
+    assert.match(output, /Updates unavailable|Обновления недоступны/);
+    assert.doesNotMatch(output, /Unexpected error|Непредвиденная ошибка/);
+  });
+}
+
+test('update: an explicit update request from a private repository explains what to do', (t) => {
+  const stub = makeFetchStub(404);
+  t.after(stub.cleanup);
+  const { code, output } = runLauncher(['--root', privateRepoRoot(t), '--update'], stub);
+  assert.equal(code, 1, output);
+  assert.match(output, /GH_TOKEN/);
+  assert.doesNotMatch(output, /Unexpected error|Непредвиденная ошибка/);
 });

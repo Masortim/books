@@ -151,6 +151,17 @@ const MESSAGES = {
     updateMissingMods:
       'В архиве отсутствуют модификации портативной сборки (поддержка дисков Windows). Обновление отменено, чтобы не потерять функционал.',
     updateFailed: 'Не удалось выполнить обновление.',
+    updateAuthRequired: (url) =>
+      [
+        'Не удалось проверить обновления: репозиторий портативных сборок закрыт, а программа запущена без токена доступа GitHub.',
+        `  Репозиторий: ${url}`,
+        'Один из вариантов:',
+        '  1. Задайте переменную окружения GH_TOKEN (токен с доступом к репозиторию) и запустите снова.',
+        '  2. Скачайте архив сборки вручную и перетащите его на Update-BookOrbit.cmd.',
+        'BookOrbit работает с установленной версией, ничего не изменено.',
+      ].join('\n'),
+    updateSkippedUnreachable:
+      'Обновления недоступны: репозиторий портативных сборок закрыт (нужен GH_TOKEN). Запускаю установленную версию.',
     staleCleanup: 'Обнаружены остатки прошлого запуска — привожу в порядок…',
     unexpected: 'Непредвиденная ошибка:',
   },
@@ -237,6 +248,17 @@ const MESSAGES = {
     updateMissingMods:
       'The archive does not contain the portable modifications (multi-drive support). Refusing to overwrite custom functionality.',
     updateFailed: 'Could not complete the update.',
+    updateAuthRequired: (url) =>
+      [
+        'Could not check for updates: the portable build repository is private and no GitHub token is available.',
+        `  Repository: ${url}`,
+        'Options:',
+        '  1. Set GH_TOKEN (with access to the repository) and try again.',
+        '  2. Download the build archive manually and drop it onto Update-BookOrbit.cmd.',
+        'BookOrbit keeps running the installed version; nothing was changed.',
+      ].join('\n'),
+    updateSkippedUnreachable:
+      'Updates unavailable: the portable build repository is private (GH_TOKEN required). Starting the installed version.',
     staleCleanup: 'Found leftovers of a previous run - cleaning up...',
     unexpected: 'Unexpected error:',
   },
@@ -1931,7 +1953,15 @@ async function fetchGithubJson(url) {
   if (token && /^https:\/\/api\.github\.com\//i.test(url)) headers.Authorization = `Bearer ${token}`;
   const res = await fetch(url, { redirect: 'follow', headers, signal: AbortSignal.timeout(30000) });
   const text = await res.text();
-  if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 240)}`);
+  if (!res.ok) {
+    // GitHub answers 404 instead of 403 for private repositories requested without a token.
+    if (res.status === 404 || res.status === 401) {
+      const error = new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 240)}`);
+      error.status = res.status;
+      throw error;
+    }
+    throw new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 240)}`);
+  }
   return JSON.parse(text);
 }
 
@@ -1998,7 +2028,19 @@ async function updateMain({ source, force, checkOnly, automatic = false }) {
     if (checkOnly || !source || /^https?:\/\//i.test(source)) {
       if (!source) {
         say(t('updateChecking'));
-        const release = await fetchGithubJson(`https://api.github.com/repos/${repoSlug}/releases/latest`);
+        let release;
+        try {
+          release = await fetchGithubJson(`https://api.github.com/repos/${repoSlug}/releases/latest`);
+        } catch (error) {
+          if (error.status !== 404 && error.status !== 401) throw error;
+          // A private packaging repository cannot be queried without a token. Startup must not be
+          // blocked by that, and an explicit update request should say what to do instead.
+          if (automatic) {
+            say(t('updateSkippedUnreachable'));
+            return 0;
+          }
+          throw new LauncherError(t('updateAuthRequired', `https://github.com/${repoSlug}`));
+        }
         const latestTag = String(release.tag_name ?? '').trim();
         const newer = isPortableReleaseNewer(latestTag, currentInfo);
         if (!newer && !force) {
