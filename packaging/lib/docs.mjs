@@ -153,6 +153,9 @@ ${rule('-')}
 и устанавливается перед запуском. При ошибке будет предпринята попытка запустить
 установленную версию. Для отключения задайте BOOKORBIT_AUTO_UPDATE=0.
 Данные и книги сохраняются, но правки непосредственно в app и runtime не переносятся.
+Если репозиторий сборок закрыт, для проверки обновлений нужен токен GitHub с доступом
+к нему: задайте переменную окружения GH_TOKEN перед запуском. Без токена
+автообновление пропускается, а установленная версия запускается как обычно.
 
 Способ 1 — обновление по запросу:
   Запустите Update-BookOrbit.cmd (или выполните Start-BookOrbit.cmd --update).
@@ -240,6 +243,8 @@ app\\patches, see ADDITIONAL_TERMS.md.
    Stop-BookOrbit.cmd.
 6. To update in place while preserving data, settings and multi-drive features,
    run Update-BookOrbit.cmd (or Start-BookOrbit.cmd --update [zip]).
+   If the build repository is private, set GH_TOKEN (a token with access to it)
+   before starting; otherwise the update check is skipped.
 
 All data lives in the data folder; settings are in data\\config.env.
 If the folder path contains non-Latin letters, a helper link is created in
