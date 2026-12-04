@@ -935,14 +935,22 @@ async function main() {
   // Remote access: with HOST=0.0.0.0 the server listens on every interface, the window shows
   // the addresses other devices can use, and the launcher has allowed the port in the firewall.
   await check('remote access: HOST=0.0.0.0 makes BookOrbit reachable from other devices', async () => {
-    const config = fs.readFileSync(p.config, 'utf8');
+    // Nothing is running any more, and nothing may start while the file is edited: the launcher
+    // reads config.env once, right when it begins.
+    const configPath = paths().config;
+    const config = fs.readFileSync(configPath, 'utf8');
     expect(/^HOST=127\.0\.0\.1\r?$/m.test(config), 'HOST=127.0.0.1 not found in config.env');
-    fs.writeFileSync(p.config, config.replace(/^HOST=127\.0\.0\.1(\r?)$/m, 'HOST=0.0.0.0$1'));
+    fs.writeFileSync(configPath, config.replace(/^HOST=127\.0\.0\.1(\r?)$/m, 'HOST=0.0.0.0$1'));
     try {
       const fourth = await startLauncher();
       base = fourth.lock.localUrl;
       const port = fourth.lock.port;
-      expect(/Доступ с других устройств/.test(launcher.output), 'the launcher window does not show the remote-access addresses');
+      if (!/Доступ с других устройств/.test(launcher.output)) {
+        const settings = fs.readFileSync(configPath, 'utf8');
+        throw new Error(
+          `the launcher window does not show the remote-access addresses\nHOST line in config.env: ${(/^HOST=.*$/m.exec(settings) ?? ['?'])[0]}\nlauncher output:\n${launcher.output.slice(-2500)}`,
+        );
+      }
       // The window lists the addresses other devices can use (or the generic placeholder when
       // the machine has none).
       const addresses = localIPv4Addresses();
