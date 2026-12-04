@@ -68,7 +68,7 @@ export function renderReport(ctx, report) {
       out.push(`| ${check.name} | ${result} | ${String(check.detail ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').slice(0, 300)} |`);
     }
     out.push('');
-    if (state.smoke.error) out.push('```', String(state.smoke.error).slice(0, 4000), '```', '');
+    if (state.smoke.error) out.push('```', String(state.smoke.error).slice(0, 12000), '```', '');
   }
 
   const failedStage = report.stages.find((stage) => !stage.ok);

@@ -11,7 +11,11 @@ import {
   applyPortableUpdate,
   createDriveLinks,
   defaultBrowseRoot,
+  firewallRuleCommand,
+  firewallRuleName,
   isPortableReleaseNewer,
+  isRemoteBindHost,
+  localIPv4Addresses,
   parseEnvText,
   parseGithubRepoSlug,
   parsePortableReleaseTag,
@@ -47,6 +51,45 @@ test('config.env: surrounding quotes are optional', () => {
 test('config.env: lines that are not settings are ignored', () => {
   const values = parseEnvText('not a setting\n1BAD=x\n=novalue\nGOOD_1=ok');
   assert.deepEqual([...values.keys()], ['GOOD_1']);
+});
+
+test('remote access: which HOST values expose BookOrbit beyond this computer', () => {
+  assert.equal(isRemoteBindHost('127.0.0.1'), false);
+  assert.equal(isRemoteBindHost('127.5.5.5'), false);
+  assert.equal(isRemoteBindHost('::1'), false);
+  assert.equal(isRemoteBindHost('localhost'), false);
+  assert.equal(isRemoteBindHost(''), false);
+  assert.equal(isRemoteBindHost(undefined), false);
+  assert.equal(isRemoteBindHost('0.0.0.0'), true);
+  assert.equal(isRemoteBindHost(' :: '), true);
+  assert.equal(isRemoteBindHost('192.168.1.10'), true);
+});
+
+test('remote access: usable IPv4 addresses of this computer, private ranges first', () => {
+  const interfaces = {
+    'Ethernet 0': [
+      { family: 'IPv4', address: '127.0.0.1', internal: true },
+      { family: 'IPv4', address: '169.254.10.10', internal: false },
+      { family: 'IPv4', address: '10.1.2.3', internal: false },
+      { family: 'IPv6', address: 'fe80::1', internal: false },
+    ],
+    'Wi-Fi': [
+      { family: 4, address: '192.168.1.10', internal: false },
+      { family: 'IPv4', address: '192.168.1.10', internal: false },
+    ],
+    'vEthernet (WSL)': [{ family: 'IPv4', address: '172.20.0.1', internal: false }],
+  };
+  assert.deepEqual(localIPv4Addresses(interfaces), ['10.1.2.3', '192.168.1.10', '172.20.0.1']);
+  assert.deepEqual(localIPv4Addresses({}), []);
+  assert.deepEqual(localIPv4Addresses(null), []);
+});
+
+test('remote access: the firewall rule keeps a stable, quote-free name and command', () => {
+  assert.equal(firewallRuleName(3000), 'BookOrbit-Portable-TCP-3000');
+  assert.equal(
+    firewallRuleCommand(3000),
+    'netsh advfirewall firewall add rule name=BookOrbit-Portable-TCP-3000 dir=in action=allow protocol=TCP localport=3000 profile=any',
+  );
 });
 
 test('defaultBrowseRoot: uses data/drives on Windows and filesystem root elsewhere', () => {
@@ -152,6 +195,11 @@ test('docs: README and notices state the modified-version notice and multi-drive
   assert.match(notices, /modified on 2026-11-10/);
   assert.match(notices, /bookorbit-windows-drives\.patch/);
   assert.match(readme, /Update-BookOrbit\.cmd/);
+  // Remote access over the network and the internet is documented in both languages.
+  assert.match(readme, /HOST=0\.0\.0\.0/);
+  assert.match(readme, /брандмауэр/i);
+  assert.match(readme, /проброс/i);
+  assert.match(readme, /port forwarding/i);
 });
 
 test('version comparison: detects newer upstream releases and newer portable revisions', () => {

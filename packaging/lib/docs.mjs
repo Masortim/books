@@ -100,8 +100,14 @@ ${rule('-')}
   PORT=3000              порт веб-интерфейса. Если порт занят, укажите другой.
   HOST=127.0.0.1         BookOrbit виден только с этого компьютера.
   HOST=0.0.0.0           BookOrbit виден с других устройств в домашней сети
-                         (телефон, планшет, читалка). Windows спросит
-                         разрешение для брандмауэра — разрешите частные сети.
+                         (телефон, планшет, читалка) и из интернета. Лаунчер
+                         сам разрешит порт в брандмауэре Windows (может
+                         понадобиться подтверждение UAC) и покажет в окне
+                         запуска точные адреса, в том числе внешний. Для
+                         доступа из интернета дополнительно пробросьте порт
+                         (например TCP 3000) на роутере на этот компьютер.
+                         Открывать BookOrbit в интернет стоит только с надёжным
+                         паролем администратора; безопаснее — VPN.
   APP_URL=http://192.168.1.10:3000
                          адрес, по которому BookOrbit открывают с других
                          устройств; нужен для OPDS, Kobo и KOReader.
@@ -247,6 +253,10 @@ app\\patches, see ADDITIONAL_TERMS.md.
    before starting; otherwise the update check is skipped.
 
 All data lives in the data folder; settings are in data\\config.env.
+For access from other devices set HOST=0.0.0.0 in data\\config.env: the
+launcher then allows the port in the Windows firewall (a UAC confirmation
+may be needed), shows the computer's addresses - public one included - and
+internet access additionally needs a port forwarding rule on the router.
 If the folder path contains non-Latin letters, a helper link is created in
 C:\\Users\\Public\\BookOrbitPortable while BookOrbit runs (PostgreSQL needs it).
 Back up by stopping BookOrbit and copying the data folder.
