@@ -566,8 +566,10 @@ async function detectPublicIPv4() {
 async function ensureRemoteFirewallRule(port) {
   if (!IS_WIN) return 'skipped';
   const name = firewallRuleName(port);
+  logLine(`firewall: looking for rule ${name}`);
   try {
     const show = await runCaptured('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${name}`], { timeoutMs: 20000 });
+    logLine(`firewall: show exit=${show.code} output=${(show.output || '').trim().slice(-160)}`);
     if (show.code === 0 && show.output.includes(name)) {
       logLine(`firewall: rule ${name} is already present`);
       return 'exists';
@@ -611,7 +613,9 @@ async function ensureRemoteFirewallRule(port) {
  * rule for the port. Runs only when the configured HOST binds beyond loopback.
  */
 async function reportRemoteAccess(config) {
+  logLine('remote access: reporting');
   const firewall = await ensureRemoteFirewallRule(config.port);
+  logLine(`remote access: firewall status ${firewall}`);
   say(t('remoteTitle'));
   const addresses = localIPv4Addresses();
   if (addresses.length > 0) {
