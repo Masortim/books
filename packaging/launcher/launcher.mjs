@@ -1793,6 +1793,7 @@ async function startMain(options) {
     say('');
     say(t('ready'));
     say(t('address', config.appUrl));
+    logLine(`config: HOST=${config.host} PORT=${config.port} file=${FILE.config}`);
     if (isRemoteBindHost(config.host)) await reportRemoteAccess(config);
     if (needsSetup) {
       say('');

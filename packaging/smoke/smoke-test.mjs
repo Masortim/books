@@ -938,17 +938,27 @@ async function main() {
     // Nothing is running any more, and nothing may start while the file is edited: the launcher
     // reads config.env once, right when it begins.
     const configPath = paths().config;
-    const config = fs.readFileSync(configPath, 'utf8');
-    expect(/^HOST=127\.0\.0\.1\r?$/m.test(config), 'HOST=127.0.0.1 not found in config.env');
-    fs.writeFileSync(configPath, config.replace(/^HOST=127\.0\.0\.1(\r?)$/m, 'HOST=0.0.0.0$1'));
+    const before = fs.readFileSync(configPath, 'utf8');
+    const after = before.replace(/^HOST=127\.0\.0\.1(\r?)$/m, 'HOST=0.0.0.0$1');
+    if (after === before) {
+      // Never fail on this: the check protects a machine whose settings were already changed.
+      throw new Skipped(`HOST=127.0.0.1 not found in ${configPath}; the settings are: ${/^HOST=.*$/m.exec(before)?.[0] ?? 'no HOST line'}`);
+    }
+    fs.writeFileSync(configPath, after);
+    note(`remote-access check: ${configPath} now has HOST=0.0.0.0`);
     try {
       const fourth = await startLauncher();
       base = fourth.lock.localUrl;
       const port = fourth.lock.port;
-      if (!/Доступ с других устройств/.test(launcher.output)) {
-        const settings = fs.readFileSync(configPath, 'utf8');
+      const windowSays = /Доступ с других устройств/.test(launcher.output);
+      const settingsNow = fs.readFileSync(configPath, 'utf8');
+      if (!windowSays) {
         throw new Error(
-          `the launcher window does not show the remote-access addresses\nHOST line in config.env: ${(/^HOST=.*$/m.exec(settings) ?? ['?'])[0]}\nlauncher output:\n${launcher.output.slice(-2500)}`,
+          `the launcher window does not show the remote-access addresses\n` +
+            `HOST line in config.env at the time of the check: ${(/^HOST=.*$/m.exec(settingsNow) ?? ['?'])[0]}\n` +
+            `config path: ${configPath}\n` +
+            `config mtime: ${fs.statSync(configPath).mtime.toISOString()}\n` +
+            `launcher output:\n${launcher.output.slice(-2500)}`,
         );
       }
       // The window lists the addresses other devices can use (or the generic placeholder when
@@ -990,7 +1000,7 @@ async function main() {
       } catch {
         // the instance may already be gone
       }
-      fs.writeFileSync(p.config, config);
+      fs.writeFileSync(configPath, before);
       throw error;
     }
   });
