@@ -108,6 +108,24 @@ export async function fetchUpstream(ctx) {
   };
 }
 
+/**
+ * Extracts the version from the merged stdout+stderr of `pnpm --version`.
+ *
+ * Since pnpm 12 the npm package is a thin wrapper around a native binary: on its first use it
+ * downloads that binary and announces it on stderr ("Downloading the pnpm 12.23.0 binary for
+ * win32-x64...") before the binary itself prints the version. The version is therefore not
+ * necessarily the first - or the only - line of the output; the last line that consists of a
+ * bare version number is the version.
+ */
+function parsePnpmVersion(output) {
+  const lines = String(output ?? '').split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const match = /^\s*v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z-.]+)?(?:\+[0-9A-Za-z-.]+)?)\s*$/.exec(lines[index]);
+    if (match) return match[1];
+  }
+  return null;
+}
+
 /** Provides the Node.js that builds (and on Windows also ships) and pnpm at the required versions. */
 export async function setupToolchain(ctx) {
   const { node } = ctx.sources;
@@ -154,7 +172,16 @@ export async function setupToolchain(ctx) {
   } else {
     fs.writeFileSync(path.join(shims, 'pnpm'), `#!/bin/sh\nexec "${nodeExe}" "${pnpmEntry}" "$@"\n`, { mode: 0o755 });
   }
-  const pnpmVersion = (await sh(nodeExe, [pnpmEntry, '--version'], { quiet: true })).output.trim();
+  // The first run of the pnpm >= 12 wrapper downloads the platform binary and prints a
+  // progress line next to the version; later runs are quiet. Parse the version out of
+  // whatever came back instead of assuming it is the whole output.
+  const versionRun = await sh(nodeExe, [pnpmEntry, '--version'], { quiet: true });
+  const pnpmVersion = parsePnpmVersion(versionRun.output);
+  if (!pnpmVersion) {
+    throw new Error(`Could not determine the version of the pnpm at ${pnpmEntry}; its output was:\n${String(versionRun.output).trim()}`);
+  }
+  const extraOutput = String(versionRun.output).trim().split(/\r?\n/).filter((line) => line.trim() !== pnpmVersion && line.trim() !== `v${pnpmVersion}`);
+  if (extraOutput.length > 0) log(`pnpm wrapper printed: ${extraOutput.join(' | ')}`);
   log(`toolchain: node ${nodeVersion}, pnpm ${pnpmVersion}`);
   return { nodeExe, nodeVersion, nodeSha256, pnpmEntry, pnpmVersion, shims };
 }
