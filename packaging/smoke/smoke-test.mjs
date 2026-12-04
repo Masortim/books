@@ -332,6 +332,22 @@ async function waitForExit(state, timeoutMs) {
   return state.exited;
 }
 
+/**
+ * Waits until the launcher window shows what `predicate` looks for. The lock file turns to
+ * "running" before the launcher has printed everything: the address and the setup token come
+ * right after it, and the remote-access section only after the firewall has been configured
+ * and the public address looked up - tens of seconds later. A check must not read the window
+ * output the moment the lock appears.
+ */
+async function waitForLauncherOutput(predicate, timeoutMs = 90000) {
+  const begin = Date.now();
+  while (Date.now() - begin < timeoutMs) {
+    if (predicate(launcher.output)) return true;
+    await sleep(250);
+  }
+  return predicate(launcher.output);
+}
+
 async function postgresRunning() {
   const p = paths();
   if (!fs.existsSync(path.join(p.pgData, 'PG_VERSION'))) return false;
@@ -565,14 +581,16 @@ async function main() {
   base = first.lock.localUrl;
   record('first start: database created, migrations applied, server healthy', true, `${first.seconds} s, ${base}`);
 
-  await check('launcher window shows address and setup token', () => {
+  await check('launcher window shows address and setup token', async () => {
     const config = fs.readFileSync(p.config, 'utf8');
     const setupToken = /^SETUP_BOOTSTRAP_TOKEN=(.+)$/m.exec(config)?.[1]?.trim();
     expect(setupToken, 'no setup token in config.env');
+    // Keep the token for the setup check even if the window assertion below were to fail.
+    fixtures.setupToken = setupToken;
+    await waitForLauncherOutput((text) => text.includes(setupToken), 60000);
     expect(launcher.output.includes(setupToken), 'the setup token is not shown');
     expect(launcher.output.includes('http://localhost:'), 'the address is not shown');
     expect(/BookOrbit запущен/.test(launcher.output), 'Russian status text missing');
-    fixtures.setupToken = setupToken;
     return 'Russian messages, token and address present';
   });
 
@@ -950,7 +968,11 @@ async function main() {
       const fourth = await startLauncher();
       base = fourth.lock.localUrl;
       const port = fourth.lock.port;
-      const windowSays = /Доступ с других устройств/.test(launcher.output);
+      // The section is printed only after the firewall rule has been taken care of (netsh can
+      // take tens of seconds) and the public address looked up, so wait for its last line -
+      // the security warning, which mentions VPN in both languages - before reading the window.
+      const sectionDone = await waitForLauncherOutput((text) => text.includes('VPN'), 150000);
+      const windowSays = sectionDone && /Доступ с других устройств/.test(launcher.output);
       const settingsNow = fs.readFileSync(configPath, 'utf8');
       if (!windowSays) {
         // The launcher logs what it read; find its record for this very start.
@@ -983,7 +1005,17 @@ async function main() {
         const rule = firewallRuleName(port);
         const show = await run('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${rule}`], { timeoutMs: 30000 });
         firewallSkip = show.code === 0 ? '' : `the firewall could not be queried on this machine (netsh exit ${show.code})`;
-        if (!firewallSkip) expect(show.output.includes(rule), `the firewall rule ${rule} is missing`);
+        if (!firewallSkip && !show.output.includes(rule)) {
+          // The launcher maintains the rule on a best effort: on a machine where it lacks the
+          // rights to add one it says so in its log and prints the command for the administrator.
+          // That is an environment limit, not a package defect - report it, do not fail.
+          const logText = fs.readFileSync(path.join(paths().logs, 'launcher.log'), 'utf8');
+          if (/firewall: could not add rule|firewall: check failed|elevation was requested/.test(logText)) {
+            firewallSkip = `the launcher could not add the firewall rule ${rule} on this machine (no administrator rights)`;
+          } else {
+            expect(false, `the firewall rule ${rule} is missing although the launcher reported no trouble`);
+          }
+        }
       }
       // Reaching the port through a real network address depends on the machine's firewall
       // hairpinning; report what happened, but do not fail the package on it.
