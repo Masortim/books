@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { firewallRuleName, localIPv4Addresses } from '../launcher/launcher.mjs';
 import { makeCbz, makeEpub, makeFb2, makePdf } from './fixtures.mjs';
 
 const IS_WIN = process.platform === 'win32';
@@ -64,6 +65,7 @@ const RUSSIAN_TITLES = {
   'restart: data is still there, no setup needed': 'Перезапуск: данные на месте, повторная настройка не нужна',
   'killed launcher: nothing is left running': 'Если программу запуска снять принудительно, сервер и база данных тоже останавливаются',
   'start after a kill works': 'После принудительного снятия программа запускается снова',
+  'remote access: HOST=0.0.0.0 makes BookOrbit reachable from other devices': 'Удалённый доступ: с HOST=0.0.0.0 BookOrbit доступен с других устройств и из интернета (нужен проброс порта на роутере)',
   'a large server log is rotated': 'Журнал сервера не растёт без ограничений: большой файл сменяется новым',
   'started by double-click: BookOrbit runs in its own window, Stop-BookOrbit.cmd stops it': 'Запуск двойным щелчком: BookOrbit работает в своём окне, Stop-BookOrbit.cmd его останавливает',
   'Ctrl+C in the BookOrbit window stops it cleanly': 'Ctrl+C в окне BookOrbit корректно останавливает сервер и базу данных',
@@ -928,6 +930,61 @@ async function main() {
     expect(again.length === books.length, `${again.length} books, expected ${books.length}`);
     await stopWithCommand();
     return `started in ${third.seconds} s`;
+  });
+
+  // Remote access: with HOST=0.0.0.0 the server listens on every interface, the window shows
+  // the addresses other devices can use, and the launcher has allowed the port in the firewall.
+  await check('remote access: HOST=0.0.0.0 makes BookOrbit reachable from other devices', async () => {
+    const config = fs.readFileSync(p.config, 'utf8');
+    expect(/^HOST=127\.0\.0\.1\r?$/m.test(config), 'HOST=127.0.0.1 not found in config.env');
+    fs.writeFileSync(p.config, config.replace(/^HOST=127\.0\.0\.1(\r?)$/m, 'HOST=0.0.0.0$1'));
+    try {
+      const fourth = await startLauncher();
+      base = fourth.lock.localUrl;
+      const port = fourth.lock.port;
+      expect(/Доступ с других устройств/.test(launcher.output), 'the launcher window does not show the remote-access addresses');
+      // The window lists the addresses other devices can use (or the generic placeholder when
+      // the machine has none).
+      const addresses = localIPv4Addresses();
+      const shown = addresses.some((ip) => launcher.output.includes(`http://${ip}:${port}`));
+      expect(shown || /http:\/\/<IP-адрес/.test(launcher.output), `none of the computer's addresses (${addresses.join(', ') || 'none'}) is shown on port ${port}`);
+      let firewallSkip = '';
+      if (IS_WIN) {
+        // Listening on every interface, not just on the loopback one.
+        const netstat = await run('netstat', ['-ano', '-p', 'TCP'], { timeoutMs: 30000 });
+        const wildcard = new RegExp(`TCP\\s+0\\.0\\.0\\.0:${port}\\s+\\S+\\s+LISTENING`);
+        expect(netstat.code === 0 && wildcard.test(netstat.output), `0.0.0.0:${port} is not LISTENING (netstat exit ${netstat.code})`);
+        // The launcher maintained its firewall rule for that port. A machine whose firewall
+        // cannot even be queried is skipped; a queryable firewall without the rule is a bug.
+        const rule = firewallRuleName(port);
+        const show = await run('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${rule}`], { timeoutMs: 30000 });
+        firewallSkip = show.code === 0 ? '' : `the firewall could not be queried on this machine (netsh exit ${show.code})`;
+        if (!firewallSkip) expect(show.output.includes(rule), `the firewall rule ${rule} is missing`);
+      }
+      // Reaching the port through a real network address depends on the machine's firewall
+      // hairpinning; report what happened, but do not fail the package on it.
+      const [lan] = addresses;
+      let lanDetail = 'no LAN address on this machine';
+      if (lan) {
+        try {
+          const response = await fetch(`http://${lan}:${port}/api/v1/health`, { signal: AbortSignal.timeout(5000) });
+          lanDetail = `HTTP ${response.status} via http://${lan}:${port}`;
+        } catch (error) {
+          lanDetail = `http://${lan}:${port} did not answer from this machine (${error?.name ?? 'error'})`;
+        }
+      }
+      await stopWithCommand();
+      if (firewallSkip) throw new Skipped(firewallSkip);
+      return `listening on all interfaces, firewall rule in place; ${lanDetail}`;
+    } catch (error) {
+      try {
+        await killStrays();
+      } catch {
+        // the instance may already be gone
+      }
+      fs.writeFileSync(p.config, config);
+      throw error;
+    }
   });
 
   await check('a large server log is rotated', () => {

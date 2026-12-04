@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -93,7 +94,25 @@ const MESSAGES = {
     okPort: (p) => `готово (порт ${p})`,
     ready: 'BookOrbit запущен.',
     address: (u) => `  Адрес:  ${u}`,
-    lanHint: (p) => `  Доступ с других устройств: http://<IP-адрес этого компьютера>:${p}`,
+    remoteTitle: '  Доступ с других устройств в этой сети:',
+    remoteUrl: (u) => `    ${u}`,
+    remoteNoAddress: (p) => `    http://<IP-адрес этого компьютера>:${p}`,
+    remotePublic: (u) => `  Внешний (интернет) адрес: ${u}`,
+    remoteForward: (p) => `    Чтобы BookOrbit открывался из интернета, пробросьте TCP-порт ${p} на роутере на этот компьютер.`,
+    remoteForwardUnknown: (p) =>
+      `    Внешний адрес определён не был. Для доступа из интернета пробросьте TCP-порт ${p}\n` +
+      '    на роутере на этот компьютер и уточните внешний IP у провайдера.',
+    remoteWarning:
+      '  BookOrbit теперь доступен в сеть: убедитесь, что у администратора надёжный пароль.\n' +
+      '  Для доступа из интернета вместо открытого порта лучше использовать VPN.',
+    firewallCreated: (n, p) => `  Брандмауэр Windows: добавлено правило «${n}» - входной TCP-порт ${p} разрешён.`,
+    firewallPrompted: (n) =>
+      `  Показан запрос на подтверждение (UAC) для правила брандмауэра «${n}» -\n` +
+      '  подтвердите его, иначе с других устройств не подключиться.',
+    firewallFailed: (cmd) =>
+      '  Брандмауэр не удалось настроить автоматически (не хватает прав).\n' +
+      '  Выполните в командной строке от имени администратора:\n' +
+      `    ${cmd}`,
     setupTitle: '  Первый запуск: в браузере откроется создание учётной записи администратора.',
     setupToken: (tok) => `  Код установки (поле «Setup token»):  ${tok}`,
     setupClipboard: '  Код уже скопирован в буфер обмена — вставьте его через Ctrl+V.',
@@ -191,7 +210,25 @@ const MESSAGES = {
     okPort: (p) => `done (port ${p})`,
     ready: 'BookOrbit is running.',
     address: (u) => `  Address:  ${u}`,
-    lanHint: (p) => `  From other devices: http://<this computer's IP address>:${p}`,
+    remoteTitle: '  Reachable from other devices on this network:',
+    remoteUrl: (u) => `    ${u}`,
+    remoteNoAddress: (p) => `    http://<this computer's IP address>:${p}`,
+    remotePublic: (u) => `  Public (internet) address: ${u}`,
+    remoteForward: (p) => `    To open BookOrbit from the internet, forward TCP port ${p} on your router to this computer.`,
+    remoteForwardUnknown: (p) =>
+      `    The public address could not be determined. To reach BookOrbit from the internet, forward TCP port ${p}\n` +
+      '    on your router to this computer and ask your provider for the public IP.',
+    remoteWarning:
+      '  BookOrbit is now reachable from the network: make sure the administrator account has a strong password.\n' +
+      '  For internet access, a VPN is safer than an open port.',
+    firewallCreated: (n, p) => `  Windows firewall: rule "${n}" added - inbound TCP port ${p} is allowed.`,
+    firewallPrompted: (n) =>
+      `  A confirmation request (UAC) was shown for the firewall rule "${n}" -\n` +
+      '  accept it, or other devices will not be able to connect.',
+    firewallFailed: (cmd) =>
+      '  The firewall could not be configured automatically (administrator rights are missing).\n' +
+      '  Run this in an administrator command prompt:\n' +
+      `    ${cmd}`,
     setupTitle: '  First run: the browser opens the administrator account setup.',
     setupToken: (tok) => `  Setup token:  ${tok}`,
     setupClipboard: '  The token is already in the clipboard - paste it with Ctrl+V.',
@@ -447,6 +484,154 @@ function httpGetJson(url, timeoutMs = 3000) {
   });
 }
 
+function httpGetText(url, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    const transport = url.startsWith('https:') ? https : http;
+    const request = transport.get(url, { timeout: timeoutMs }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      response.on('error', () => resolve(''));
+    });
+    request.on('timeout', () => request.destroy(new Error('timeout')));
+    request.on('error', () => resolve(''));
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote access (HOST=0.0.0.0 and friends): firewall rule, usable addresses, public IP
+// ---------------------------------------------------------------------------------------------
+
+/** True when the configured HOST makes BookOrbit listen beyond this computer's loopback. */
+export function isRemoteBindHost(host) {
+  const value = String(host ?? '').trim();
+  if (!value) return false;
+  if (value === '0.0.0.0' || value === '::') return true;
+  if (/^127\./.test(value) || value === '::1' || /^localhost$/i.test(value)) return false;
+  return true;
+}
+
+/**
+ * IPv4 addresses of this computer that other devices can actually use: no loopback, no
+ * link-local (169.254.x), no internal interfaces. Private ranges come first - they are the
+ * addresses home and office networks hand out.
+ */
+export function localIPv4Addresses(interfaces = os.networkInterfaces()) {
+  const found = [];
+  for (const entries of Object.values(interfaces ?? {})) {
+    for (const entry of entries ?? []) {
+      const family = String(entry.family ?? '').toLowerCase();
+      if (!(family === 'ipv4' || family === '4')) continue;
+      if (entry.internal) continue;
+      const address = String(entry.address ?? '');
+      if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address)) continue;
+      if (/^127\./.test(address) || address.startsWith('169.254.')) continue;
+      if (!found.includes(address)) found.push(address);
+    }
+  }
+  const rank = (address) => {
+    if (/^(192\.168\.|10\.)/.test(address)) return 0;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(address)) return 1;
+    return 2;
+  };
+  return found.sort((a, b) => rank(a) - rank(b));
+}
+
+/** The Windows firewall rule the launcher maintains for remote access; name has no spaces. */
+export function firewallRuleName(port) {
+  return `BookOrbit-Portable-TCP-${port}`;
+}
+
+/** The same rule as a one-line command a person can run in an administrator prompt. */
+export function firewallRuleCommand(port) {
+  return `netsh advfirewall firewall add rule name=${firewallRuleName(port)} dir=in action=allow protocol=TCP localport=${port} profile=any`;
+}
+
+const PUBLIC_IP_SERVICES = ['https://api.ipify.org?format=text', 'https://ifconfig.me/ip'];
+
+/** The computer's public IPv4 as seen from the internet, or null. Best effort: never throws. */
+async function detectPublicIPv4() {
+  for (const url of PUBLIC_IP_SERVICES) {
+    const match = /^(\d{1,3}(?:\.\d{1,3}){3})$/.exec((await httpGetText(url, 3500)).trim());
+    if (match) return match[1];
+  }
+  return null;
+}
+
+/**
+ * Makes sure the Windows firewall lets other devices reach the port - best effort and never
+ * fatal: BookOrbit must start even when the rule cannot be created. Returns a status for the
+ * window and the log: exists | created | prompted | failed.
+ */
+async function ensureRemoteFirewallRule(port) {
+  if (!IS_WIN) return 'skipped';
+  const name = firewallRuleName(port);
+  try {
+    const show = await runCaptured('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${name}`], { timeoutMs: 20000 });
+    if (show.code === 0 && show.output.includes(name)) {
+      logLine(`firewall: rule ${name} is already present`);
+      return 'exists';
+    }
+    const add = await runCaptured('netsh', ['advfirewall', 'firewall', 'add', 'rule', `name=${name}`, 'dir=in', 'action=allow', 'protocol=TCP', `localport=${port}`, 'profile=any'], { timeoutMs: 20000 });
+    if (add.code === 0) {
+      logLine(`firewall: rule ${name} created`);
+      return 'created';
+    }
+    logLine(`firewall: could not add rule ${name}: ${(add.output || '').trim().slice(-300)}`);
+    // Without administrator rights netsh refuses. Offer an elevated run of the same command:
+    // Windows shows its UAC prompt, and the rule appears when the person accepts it. At most
+    // once per six hours, so a launcher that restarts often does not nag.
+    const marker = path.join(DIR.tmp, `firewall-${name}.marker`);
+    let lastPrompt = 0;
+    try {
+      lastPrompt = fs.statSync(marker).mtimeMs;
+    } catch {
+      // no marker yet
+    }
+    if (Date.now() - lastPrompt < 6 * 60 * 60 * 1000) {
+      logLine('firewall: an elevation was requested less than 6 h ago; showing the manual command instead');
+      return 'failed';
+    }
+    const script = path.join(DIR.tmp, `firewall-${name}.cmd`);
+    fs.mkdirSync(DIR.tmp, { recursive: true });
+    fs.writeFileSync(script, `@netsh advfirewall firewall add rule name=${name} dir=in action=allow protocol=TCP localport=${port} profile=any\r\n`, 'ascii');
+    fs.writeFileSync(marker, new Date().toISOString(), 'ascii');
+    const elevated = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Start-Process -FilePath "${script}" -Verb RunAs`], { windowsHide: true, stdio: 'ignore', detached: true });
+    elevated.on('error', () => logLine('firewall: the elevation helper could not start'));
+    elevated.unref();
+    return 'prompted';
+  } catch (error) {
+    logLine(`firewall: check failed: ${error?.message ?? error}`);
+    return 'failed';
+  }
+}
+
+/**
+ * Shows how other devices - and the internet - can reach BookOrbit, and maintains the firewall
+ * rule for the port. Runs only when the configured HOST binds beyond loopback.
+ */
+async function reportRemoteAccess(config) {
+  const firewall = await ensureRemoteFirewallRule(config.port);
+  say(t('remoteTitle'));
+  const addresses = localIPv4Addresses();
+  if (addresses.length > 0) {
+    for (const address of addresses.slice(0, 3)) say(t('remoteUrl', `http://${address}:${config.port}`));
+  } else {
+    say(t('remoteNoAddress', config.port));
+  }
+  if (firewall === 'created') say(t('firewallCreated', firewallRuleName(config.port), config.port));
+  if (firewall === 'prompted') say(t('firewallPrompted', firewallRuleName(config.port)));
+  if (firewall === 'failed') say(t('firewallFailed', firewallRuleCommand(config.port)));
+  const publicIp = await detectPublicIPv4();
+  if (publicIp) {
+    say(t('remotePublic', `http://${publicIp}:${config.port}`));
+    say(t('remoteForward', config.port));
+  } else {
+    say(t('remoteForwardUnknown', config.port));
+  }
+  say(t('remoteWarning'));
+}
+
 /**
  * Runs a program to completion with its output captured; never opens a console window.
  *
@@ -672,8 +857,15 @@ function configTemplate({ port, jwtSecret, setupToken, dbPassword }) {
     `PORT=${port}`,
     '',
     '# 127.0.0.1 - BookOrbit доступен только с этого компьютера.',
-    '# 0.0.0.0   - доступен с других устройств в локальной сети (телефон, читалка).',
-    '# 127.0.0.1 = this computer only, 0.0.0.0 = reachable from the local network.',
+    '# 0.0.0.0   - доступен с других устройств в локальной сети (телефон, читалка)',
+    '#             и из интернета (нужен проброс порта на роутере). Лаунчер сам',
+    '#             разрешит порт в брандмауэре Windows (может понадобиться подтверждение',
+    '#             UAC) и покажет доступные адреса, в том числе внешний, в окне запуска.',
+    '# 127.0.0.1 = this computer only, 0.0.0.0 = reachable from the local network',
+    '#             and from the internet (with a port forwarding rule on the router).',
+    '#             The launcher allows the port in the Windows firewall (a UAC',
+    '#             confirmation may be needed) and shows the addresses, public one',
+    '#             included, when it starts.',
     'HOST=127.0.0.1',
     '',
     '# Адрес, по которому открывают BookOrbit. Нужен для ссылок, OPDS, Kobo и KOReader.',
@@ -1601,7 +1793,7 @@ async function startMain(options) {
     say('');
     say(t('ready'));
     say(t('address', config.appUrl));
-    if (config.host === '0.0.0.0' || config.host === '::') say(t('lanHint', config.port));
+    if (isRemoteBindHost(config.host)) await reportRemoteAccess(config);
     if (needsSetup) {
       say('');
       say(t('setupTitle'));
