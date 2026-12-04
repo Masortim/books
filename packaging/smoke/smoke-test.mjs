@@ -945,7 +945,7 @@ async function main() {
       throw new Skipped(`HOST=127.0.0.1 not found in ${configPath}; the settings are: ${/^HOST=.*$/m.exec(before)?.[0] ?? 'no HOST line'}`);
     }
     fs.writeFileSync(configPath, after);
-    note(`remote-access check: ${configPath} now has HOST=0.0.0.0`);
+    note(`remote-access check: ${configPath} now has HOST=0.0.0.0 (sha256 ${crypto.createHash('sha256').update(after).digest('hex').slice(0, 16)})`);
     try {
       const fourth = await startLauncher();
       base = fourth.lock.localUrl;
@@ -953,11 +953,17 @@ async function main() {
       const windowSays = /Доступ с других устройств/.test(launcher.output);
       const settingsNow = fs.readFileSync(configPath, 'utf8');
       if (!windowSays) {
+        // The launcher logs what it read; find its record for this very start.
+        const logTail = fs.existsSync(path.join(paths().logs, 'launcher.log'))
+          ? fs.readFileSync(path.join(paths().logs, 'launcher.log'), 'utf8')
+          : '';
+        const configLines = logTail.split(/\r?\n/).filter((line) => line.includes('config: HOST=')).slice(-3);
         throw new Error(
           `the launcher window does not show the remote-access addresses\n` +
-            `HOST line in config.env at the time of the check: ${(/^HOST=.*$/m.exec(settingsNow) ?? ['?'])[0]}\n` +
-            `config path: ${configPath}\n` +
-            `config mtime: ${fs.statSync(configPath).mtime.toISOString()}\n` +
+            `config on disk: path=${configPath} mtime=${fs.statSync(configPath).mtime.toISOString()} ` +
+            `sha256=${crypto.createHash('sha256').update(settingsNow).digest('hex').slice(0, 16)} ` +
+            `HOST=${(/^HOST=.*$/m.exec(settingsNow) ?? ['?'])[0]}\n` +
+            `what the launcher logged: ${configLines.join(' | ') || 'nothing'}\n` +
             `launcher output:\n${launcher.output.slice(-2500)}`,
         );
       }
@@ -1337,7 +1343,11 @@ const result = {
   environment: environmentSummary(),
   system: IS_WIN ? `${os.version()} (${os.release()})` : `${process.platform} ${os.release()}`,
   checks,
-  error: fatal ? String(fatal?.message ?? fatal).slice(0, 4000) : failed.length ? `${failed.length} check(s) failed: ${failed.map((item) => item.name).join('; ')}` : null,
+  error: fatal
+    ? String(fatal?.message ?? fatal).slice(0, 4000)
+    : failed.length
+      ? failed.map((item) => `${item.name}: ${item.detail}`).join('\n').slice(0, 4000)
+      : null,
   diagnostics: failed.length || fatal ? collectDiagnostics() : undefined,
 };
 if (options.result) fs.writeFileSync(path.resolve(options.result), `${JSON.stringify(result, null, 2)}\n`);
