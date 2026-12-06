@@ -132,18 +132,6 @@ jobs:
             .work/state.json
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-      - name: Keep the build logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: portable-update-logs-${{ needs.check.outputs.latest_tag }}
-          path: |
-            .work/logs
-            .work/report.md
-            .work/report.json
-          retention-days: 14
-          if-no-files-found: ignore
-
       - name: Commit updated sources.json and publish the portable release
         if: success() && (github.event_name == 'schedule' || inputs.publish)
         shell: bash
