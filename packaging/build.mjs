@@ -116,8 +116,13 @@ async function main() {
 
   const implementations = {
     unit: async () => {
-      // Launcher logic that the end-to-end test cannot reach on the build machine.
-      await sh(process.execPath, ['--test', path.join(PACKAGING, 'test', 'launcher.test.mjs')], { logName: 'unit' });
+      // Run every repository test, including release-workflow helpers added after the initial suite.
+      const testDir = path.join(PACKAGING, 'test');
+      const testFiles = fs.readdirSync(testDir)
+        .filter((file) => file.endsWith('.test.mjs'))
+        .sort()
+        .map((file) => path.join(testDir, file));
+      await sh(process.execPath, ['--test', ...testFiles], { logName: 'unit' });
     },
     upstream: async () => {
       state.upstream = await fetchUpstream(ctx);

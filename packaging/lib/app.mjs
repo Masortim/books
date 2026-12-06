@@ -306,12 +306,12 @@ export async function buildApp(ctx, upstream, toolchain) {
     throw new Error(`Upstream asks for pnpm ${wanted}, but toolchain prepared ${toolchain.pnpmVersion}. Re-run the toolchain stage.`);
   }
 
-  // The commands mirror upstream's Dockerfile.
+  // The commands mirror upstream's Dockerfile. Both TypeScript builds can exceed Node's default
+  // ~2 GiB heap on the Windows runner; give the server checker the same headroom as the client.
   await pnpm(['install', '--frozen-lockfile', '--filter', 'server...', '--filter', 'client...', '--store-dir', ctx.paths.pnpmStore]);
-  await pnpm(['--config.verify-deps-before-run=false', '--filter', 'server', 'run', 'build']);
-  await pnpm(['--config.verify-deps-before-run=false', '--filter', 'client', 'run', 'build-only'], {
-    env: { ...env, NODE_OPTIONS: '--max-old-space-size=4096' },
-  });
+  const buildEnv = { ...env, NODE_OPTIONS: '--max-old-space-size=4096' };
+  await pnpm(['--config.verify-deps-before-run=false', '--filter', 'server', 'run', 'build'], { env: buildEnv });
+  await pnpm(['--config.verify-deps-before-run=false', '--filter', 'client', 'run', 'build-only'], { env: buildEnv });
 
   // A hoisted (flat) node_modules has no symlinks or junctions, so the folder survives being zipped and moved.
   const deploy = ctx.paths.deploy;

@@ -2,8 +2,8 @@
   "//": "Pinned inputs of the portable build. Every download is verified against the checksum recorded here.",
   "upstream": {
     "repo": "https://github.com/bookorbit/bookorbit.git",
-    "tag": "v3.11.0",
-    "commit": "17ffd73efc41bfe7d471204799f5e4462a7c1b03"
+    "tag": "v3.12.0",
+    "commit": "48148657b81194c82f5368d5b78a68339d5014cb"
   },
   "//mods": "Portable modifications live in packaging/mods/ as symbol-anchored modules so upstream updates do not collide on line numbers; build.mjs exports the exact git diff to app/patches/bookorbit-portable.patch inside every archive.",
   "node": {
