@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { formatBytes, log, readJson, setLogDirectory, sh } from './lib/util.mjs';
+import { findStalePortableReleaseTags } from './lib/releases.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const work = path.resolve(process.env.BO_WORK ?? path.join(REPO, '.work'));
@@ -22,6 +23,20 @@ if (!smoke?.ok || !verification?.ok) throw new Error('Refusing to publish: the a
 const dryRun = process.argv.includes('--dry-run');
 const repository = process.env.GITHUB_REPOSITORY;
 const gh = (args, options = {}) => sh('gh', args, { logName: 'release', ...options });
+
+async function deletePreviousPortableReleases(currentTag) {
+  const result = await gh(
+    ['api', 'repos/{owner}/{repo}/releases', '--paginate', '--jq', '.[].tag_name'],
+    { quiet: true },
+  );
+  const releaseTags = result.output.split(/\r?\n/).map((tag) => tag.trim()).filter(Boolean);
+  const staleTags = findStalePortableReleaseTags(currentTag, releaseTags);
+  for (const staleTag of staleTags) {
+    log(`deleting previous portable release ${staleTag} and its tag`);
+    await gh(['release', 'delete', staleTag, '--yes', '--cleanup-tag', ...(repository ? ['--repo', repository] : [])]);
+  }
+  log(`portable release cleanup: removed ${staleTags.length} previous release(s)`);
+}
 
 // The tag doubles as the package revision recorded inside the archive.
 let tag = state.revision;
@@ -99,10 +114,12 @@ const args = ['release', 'create', tag, pkg.zip, pkg.checksumFile, '--title', ti
 // A draft is visible to the repository's maintainers only and creates no tag: used to rehearse publishing.
 const draft = process.env.BO_RELEASE_DRAFT === '1';
 if (draft) args.push('--draft');
+else args.push('--latest');
 if (process.env.GITHUB_SHA) args.push('--target', process.env.GITHUB_SHA);
 if (repository) args.push('--repo', repository);
 await gh(args);
 log(`${draft ? 'drafted' : 'released'} ${tag}: ${pkg.zipName} (${formatBytes(pkg.size)})`);
+if (!draft) await deletePreviousPortableReleases(tag);
 if (process.env.GITHUB_STEP_SUMMARY) {
   fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n### Release\n\nPublished \`${tag}\` with \`${pkg.zipName}\`.\n`);
 }
