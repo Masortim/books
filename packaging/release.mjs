@@ -51,10 +51,14 @@ const checks = (smoke.checks ?? []).filter((check) => !check.skipped);
 // Could not be carried out on the build machine: listed separately, they say nothing about the archive.
 const notRun = (smoke.checks ?? []).filter((check) => check.skipped);
 const components = (runtime?.components ?? []).map((component) => `| ${component.name} | ${component.version} |`).join('\n');
+const openPlugins = state.app?.openPlugins?.plugins ?? [];
+const pluginNames = openPlugins.map((plugin) => plugin.label).filter(Boolean).join(' и ');
+const pluginComponents = openPlugins.map((plugin) => `| Indexer plugin: ${plugin.label} | ${plugin.version} |`).join('\n');
 const modifiedDate = new Date().toISOString().slice(0, 10);
 const notes = `**Неофициальная модифицированная** портативная сборка [BookOrbit ${version}](${upstreamUrl}/releases/tag/${upstream.tag}) для Windows 10/11 (x64), дата модификации: ${modifiedDate}.
 Работает без установки и без Docker: в архиве уже есть всё необходимое. В сборку включён патч поддержки всех локальных дисков Windows (\`app\\patches\` в архиве): папки и книги можно добавлять в библиотеку с любого диска компьютера, а не только с того диска, где лежит программа.
 Авторы BookOrbit эту сборку не выпускали и поддержку по ней не оказывают.
+${pluginNames ? `В архив заранее включены индексаторы ${pluginNames}. Сохранены их подписанные каналы обновлений; плагины, установленные или обновлённые пользователем, не перезаписываются при обновлении портативной сборки.` : ''}
 
 ## Как пользоваться
 
@@ -73,7 +77,7 @@ const notes = `**Неофициальная модифицированная** �
 | Компонент | Версия |
 | --- | --- |
 | BookOrbit | ${version} (\`${upstream.commit.slice(0, 12)}\` + патч дисков Windows) |
-${components}
+${components}${components && pluginComponents ? '\n' : ''}${pluginComponents}
 
 ## Проверка
 

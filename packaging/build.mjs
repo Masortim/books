@@ -4,7 +4,7 @@
 //   node packaging/build.mjs                 run every stage
 //   node packaging/build.mjs --stage app     run selected stages (comma separated)
 //
-// Stages: unit, upstream, toolchain, app, runtime, assemble, verify, package, smoke
+// Stages: unit, upstream, plugins, toolchain, app, runtime, assemble, verify, package, smoke
 // Everything is written below --work (default: <repository>/.work).
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,12 +14,13 @@ import { buildApp, cachedAppMatchesUpstream, fetchUpstream, setupToolchain } fro
 import { assembleBundle, packageBundle, verifyBundle } from './lib/bundle.mjs';
 import { writeReport } from './lib/report.mjs';
 import { buildRuntime } from './lib/runtime.mjs';
-import { IS_WIN, hashFile, log, mkdirp, readJson, setLogDirectory, sh, writeJson } from './lib/util.mjs';
+import { fetchOpenPlugins, installOpenPlugins } from './lib/plugins.mjs';
+import { IS_WIN, directoryStats, hashFile, log, mkdirp, readJson, setLogDirectory, sh, writeJson } from './lib/util.mjs';
 import { listModEngineFiles } from './mods/index.mjs';
 
 const PACKAGING = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(PACKAGING, '..');
-const ALL_STAGES = ['unit', 'upstream', 'toolchain', 'app', 'runtime', 'assemble', 'verify', 'package', 'smoke'];
+const ALL_STAGES = ['unit', 'upstream', 'plugins', 'toolchain', 'app', 'runtime', 'assemble', 'verify', 'package', 'smoke'];
 
 function parseArguments(argv) {
   const options = { stages: null, work: null, upstreamRef: null, revision: null, force: false };
@@ -42,7 +43,7 @@ function parseArguments(argv) {
 /** A fingerprint of everything that decides what the app and runtime folders contain. */
 async function inputFingerprint(sources) {
   const parts = [JSON.stringify(sources), process.platform];
-  for (const file of ['build.mjs', 'lib/app.mjs', 'lib/runtime.mjs', 'lib/util.mjs', 'lib/pe.mjs']) {
+  for (const file of ['build.mjs', 'lib/app.mjs', 'lib/plugins.mjs', 'lib/runtime.mjs', 'lib/util.mjs', 'lib/pe.mjs']) {
     parts.push(await hashFile(path.join(PACKAGING, file)));
   }
   // The mods and any patches change the built application, so they are part of the fingerprint too.
@@ -74,6 +75,7 @@ async function main() {
       downloads: path.join(work, 'downloads'),
       toolchain: path.join(work, 'toolchain'),
       upstream: path.join(work, 'upstream'),
+      openPlugins: path.join(work, 'open-plugins'),
       pnpmStore: path.join(work, 'pnpm-store'),
       deploy: path.join(work, 'deploy'),
       app: path.join(work, 'app'),
@@ -128,20 +130,39 @@ async function main() {
       state.upstream = await fetchUpstream(ctx);
       setRevision();
     },
+    plugins: async () => {
+      state.openPlugins = await fetchOpenPlugins(ctx);
+    },
     toolchain: async () => {
       state.toolchain = await setupToolchain(ctx);
     },
     app: async () => {
       const marker = path.join(ctx.paths.app, '.complete');
       const upstream = need('upstream', 'upstream');
+      const pluginSource = need('openPlugins', 'plugins');
       if (!options.force && fs.existsSync(marker) && fs.readFileSync(marker, 'utf8').trim() === fingerprint) {
         if (await cachedAppMatchesUpstream(ctx.paths.app, state.app, upstream)) {
           log('app: restored from cache, not rebuilding');
-          return;
+        } else {
+          log('app: cached source or patch checksum differs; rebuilding');
+          state.app = await buildApp(ctx, upstream, need('toolchain', 'toolchain'));
         }
-        log('app: cached source or patch checksum differs; rebuilding');
+      } else {
+        state.app = await buildApp(ctx, upstream, need('toolchain', 'toolchain'));
       }
-      state.app = await buildApp(ctx, upstream, need('toolchain', 'toolchain'));
+
+      // The package contains verified plugin entrypoints. The portable launcher seeds these into
+      // writable app data without overwriting plugins a user already installed or updated.
+      state.app.openPlugins = installOpenPlugins(ctx.paths.app, pluginSource);
+      const stats = directoryStats(ctx.paths.app);
+      state.app.files = stats.files;
+      state.app.bytes = stats.bytes;
+      state.app.longestPath = stats.longestPath.split(path.sep).join('/');
+      writeJson(path.join(ctx.paths.app, '.portable-app.json'), {
+        ...state.app,
+        npmPackages: undefined,
+        packageCount: state.app.npmPackages.length,
+      });
       fs.writeFileSync(marker, fingerprint);
     },
     runtime: async () => {

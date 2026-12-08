@@ -1,0 +1,208 @@
+import { createHash, createPublicKey, verify } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { log, mkdirp, rmrf, sh, writeJson } from './util.mjs';
+
+const TYPE_SLUG = /^[a-z0-9][a-z0-9-]{0,29}$/;
+const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const COMMIT = /^[a-f0-9]{40}$/;
+const SHA256 = /^[a-f0-9]{64}$/;
+
+const git = (args, options = {}) => sh('git', args, { logName: 'plugins', ...options });
+
+function repoSlugFromUrl(url) {
+  const match = /^(?:https?:\/\/github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(String(url ?? ''));
+  if (!match) throw new Error(`Cannot derive a GitHub repository from openPlugins.repo: ${url}`);
+  return match[1];
+}
+
+function property(source, name, kind = 'string') {
+  const start = source.indexOf('export default');
+  if (start < 0) throw new Error('plugin has no default export');
+  const declaration = source.slice(start);
+  const match = kind === 'number'
+    ? new RegExp(`\\b${name}\\s*:\\s*(\\d+)`).exec(declaration)
+    : new RegExp(`\\b${name}\\s*:\\s*(['"])([^'"]+)\\1`).exec(declaration);
+  return match ? (kind === 'number' ? Number(match[1]) : match[2]) : null;
+}
+
+function sha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function verifyPluginSignature(source, signature, publicKey) {
+  if (typeof signature !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(signature)) return false;
+  try {
+    const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: publicKey }, format: 'jwk' });
+    return verify(null, source, key, Buffer.from(signature, 'base64'));
+  } catch {
+    return false;
+  }
+}
+
+function validateSourceUrl(value, repoSlug, type) {
+  try {
+    const url = new URL(value);
+    const parts = url.pathname.split('/').filter(Boolean);
+    const slug = repoSlug.split('/');
+    return url.protocol === 'https:' && url.hostname === 'raw.githubusercontent.com' && !url.search && !url.hash &&
+      parts.length === 6 && parts[0].toLowerCase() === slug[0].toLowerCase() &&
+      parts[1].toLowerCase() === slug[1].toLowerCase() && COMMIT.test(parts[2]) &&
+      parts[3] === 'indexers' && parts[4] === type && parts[5] === 'index.mjs';
+  } catch {
+    return false;
+  }
+}
+
+function validateManifest({ manifest, plugin, source, repoSlug }) {
+  if (manifest?.schemaVersion !== 1 || manifest.type !== plugin.type || manifest.version !== plugin.version) {
+    throw new Error(`${plugin.type}: signed update manifest does not match its pinned type/version`);
+  }
+  if (manifest.sha256 !== plugin.sha256 || sha256(source) !== plugin.sha256) {
+    throw new Error(`${plugin.type}: plugin bytes do not match the pinned and signed SHA-256`);
+  }
+  if (!validateSourceUrl(manifest.sourceUrl, repoSlug, plugin.type)) {
+    throw new Error(`${plugin.type}: signed source URL is not a pinned plugin-repository file`);
+  }
+  if (!verifyPluginSignature(source, manifest.signature, plugin.publicKey)) {
+    throw new Error(`${plugin.type}: Ed25519 signature in the update manifest is invalid`);
+  }
+}
+
+function pluginApiVersion(upstreamDir) {
+  const contractFile = path.join(upstreamDir, 'server', 'src', 'modules', 'book-request', 'indexers', 'plugins', 'plugin-shape.ts');
+  const contract = fs.readFileSync(contractFile, 'utf8');
+  const value = Number(/export const PLUGIN_API_VERSION\s*=\s*(\d+)/.exec(contract)?.[1]);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`could not determine the upstream indexer plugin API version from ${contractFile}`);
+  }
+  return value;
+}
+
+/** Clone and verify the signed, pinned open indexer plugins for this release build. */
+export async function fetchOpenPlugins(ctx) {
+  const spec = ctx.sources.openPlugins;
+  if (!spec || typeof spec.repo !== 'string' || !COMMIT.test(spec.commit ?? '')) {
+    throw new Error('sources.json must pin openPlugins.repo and a full openPlugins.commit');
+  }
+  if (!Array.isArray(spec.plugins) || spec.plugins.length === 0) {
+    throw new Error('sources.json has no open indexer plugins to bundle');
+  }
+  if (spec.license !== 'MIT' || !SHA256.test(spec.licenseSha256 ?? '')) {
+    throw new Error('sources.json must pin the open plugin repository MIT licence and its SHA-256');
+  }
+
+  const repoSlug = repoSlugFromUrl(spec.repo);
+  const repository = `https://github.com/${repoSlug}`;
+  const directory = ctx.paths.openPlugins;
+  rmrf(directory);
+  await git([
+    '-c', 'core.autocrlf=false',
+    '-c', 'core.longpaths=true',
+    '-c', 'advice.detachedHead=false',
+    'clone', '--no-checkout', spec.repo, directory,
+  ]);
+  await git(['-C', directory, 'checkout', '--quiet', '--detach', spec.commit]);
+  const commit = (await git(['-C', directory, 'rev-parse', 'HEAD'], { quiet: true })).output.trim();
+  if (commit !== spec.commit) throw new Error(`open plugin commit resolved to ${commit}, expected ${spec.commit}`);
+
+  const licenseFile = path.join(directory, 'LICENSE');
+  const licenseStat = fs.existsSync(licenseFile) ? fs.lstatSync(licenseFile) : null;
+  if (!licenseStat?.isFile() || licenseStat.isSymbolicLink()) throw new Error('open plugin repository has no regular LICENSE file');
+  const licenseSha256 = sha256(fs.readFileSync(licenseFile));
+  if (spec.licenseSha256 && licenseSha256 !== spec.licenseSha256) {
+    throw new Error(`open plugin LICENSE checksum mismatch: expected ${spec.licenseSha256}, got ${licenseSha256}`);
+  }
+
+  const apiVersion = pluginApiVersion(ctx.paths.upstream);
+  const seen = new Set();
+  const plugins = [];
+  for (const pin of spec.plugins) {
+    const type = String(pin?.type ?? '');
+    const file = String(pin?.file ?? '');
+    if (!TYPE_SLUG.test(type) || file !== `indexers/${type}/index.mjs` || seen.has(type)) {
+      throw new Error(`invalid or duplicate open plugin pin: ${JSON.stringify(pin)}`);
+    }
+    if (!SEMVER.test(pin.version ?? '') || !SHA256.test(pin.sha256 ?? '')) {
+      throw new Error(`${type}: sources.json must pin a valid semantic version and SHA-256`);
+    }
+    seen.add(type);
+
+    const sourcePath = path.join(directory, ...file.split('/'));
+    const manifestPath = path.join(directory, 'updates', `${type}.json`);
+    const sourceStat = fs.existsSync(sourcePath) ? fs.lstatSync(sourcePath) : null;
+    const manifestStat = fs.existsSync(manifestPath) ? fs.lstatSync(manifestPath) : null;
+    if (!sourceStat?.isFile() || sourceStat.isSymbolicLink() || !manifestStat?.isFile() || manifestStat.isSymbolicLink()) {
+      throw new Error(`${type}: source or signed update manifest is missing or is not a regular file`);
+    }
+
+    const source = fs.readFileSync(sourcePath);
+    const sourceText = source.toString('utf8');
+    const declared = {
+      apiVersion: property(sourceText, 'apiVersion', 'number'),
+      type: property(sourceText, 'type'),
+      label: property(sourceText, 'label'),
+      version: property(sourceText, 'version'),
+      manifestUrl: property(sourceText, 'manifestUrl'),
+      publicKey: property(sourceText, 'ed25519PublicKey'),
+    };
+    if (declared.apiVersion !== apiVersion) {
+      throw new Error(`${type}: plugin API ${declared.apiVersion} is incompatible with BookOrbit plugin API ${apiVersion}`);
+    }
+    if (declared.type !== type || declared.version !== pin.version || sha256(source) !== pin.sha256) {
+      throw new Error(`${type}: source does not match the pinned type, version, and SHA-256`);
+    }
+    if (typeof declared.label !== 'string' || declared.label.trim() === '') {
+      throw new Error(`${type}: plugin has no label`);
+    }
+    if (declared.manifestUrl !== `https://raw.githubusercontent.com/${repoSlug}/main/updates/${type}.json`) {
+      throw new Error(`${type}: update manifest URL does not point to the pinned plugin publisher`);
+    }
+    if (!/^[A-Za-z0-9_-]{43}$/.test(declared.publicKey ?? '')) {
+      throw new Error(`${type}: embedded Ed25519 update public key is invalid`);
+    }
+
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const plugin = { type, version: pin.version, file, sha256: pin.sha256, publicKey: declared.publicKey };
+    validateManifest({ manifest, plugin, source, repoSlug });
+
+    plugins.push({ type, label: declared.label, version: pin.version, file, sha256: pin.sha256 });
+    log(`verified signed open indexer plugin ${type} ${pin.version} (${pin.sha256.slice(0, 12)}...)`);
+  }
+
+  return { repository, commit, apiVersion, directory, licenseFile, licenseSha256, plugins };
+}
+
+/** Copy verified plugins into the application bundle; the launcher seeds them into writable app data. */
+export function installOpenPlugins(appDir, source) {
+  const destination = path.join(appDir, 'portable-plugins');
+  rmrf(destination);
+  mkdirp(destination);
+  fs.copyFileSync(source.licenseFile, path.join(destination, 'LICENSE'));
+
+  for (const plugin of source.plugins) {
+    const sourceFile = path.join(source.directory, ...plugin.file.split('/'));
+    const targetFile = path.join(destination, ...plugin.file.split('/'));
+    mkdirp(path.dirname(targetFile));
+    fs.copyFileSync(sourceFile, targetFile);
+  }
+
+  const manifest = {
+    schemaVersion: 1,
+    repository: source.repository,
+    commit: source.commit,
+    apiVersion: source.apiVersion,
+    plugins: source.plugins.map(({ type, label, version, file, sha256: digest }) => ({ type, label, version, file, sha256: digest })),
+  };
+  writeJson(path.join(destination, 'manifest.json'), manifest);
+  return {
+    repository: source.repository,
+    commit: source.commit,
+    apiVersion: source.apiVersion,
+    license: 'MIT',
+    licenseFile: 'licenses/bookorbit-open-plugins-MIT.txt',
+    licenseSha256: source.licenseSha256,
+    plugins: manifest.plugins,
+  };
+}

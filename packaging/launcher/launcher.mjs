@@ -1714,6 +1714,15 @@ async function startMain(options) {
       if (fs.existsSync(FILE.stopRequest)) requestStop('stop-file');
     }, 500);
 
+    try {
+      await seedBundledPlugins({ appDataDir: DIR.appData, bundledPluginsDir: path.join(DIR.app, 'portable-plugins') });
+    } catch (error) {
+      // Plugins are an optional addition: a bad or incomplete bundle must not prevent BookOrbit
+      // or the portable build's existing features from starting.
+      logLine(`portable plugin seeding skipped: ${error?.message ?? error}`);
+      sayErr(`Bundled plugins could not be initialized: ${error?.message ?? error}`);
+    }
+
     // --- database ---
     if (!clusterExists()) {
       say(t('stepInitDb'));
@@ -2020,6 +2029,214 @@ function sha256OfFile(file) {
       .on('error', reject)
       .on('end', () => resolve(hash.digest('hex')));
   });
+}
+
+const PORTABLE_PLUGIN_SEED_SCHEMA = 1;
+const PORTABLE_PLUGIN_TYPE = /^[a-z0-9][a-z0-9-]{0,29}$/;
+const PORTABLE_PLUGIN_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const PORTABLE_PLUGIN_SHA256 = /^[a-f0-9]{64}$/;
+
+function maybeLstat(file) {
+  try {
+    return fs.lstatSync(file);
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null;
+    throw error;
+  }
+}
+
+function atomicWriteJson(file, value) {
+  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  try {
+    fs.renameSync(temporary, file);
+    return;
+  } catch (renameError) {
+    if (!maybeLstat(file)) {
+      fs.rmSync(temporary, { force: true });
+      throw renameError;
+    }
+    const backup = `${file}.${process.pid}.${Date.now()}.bak`;
+    try {
+      fs.renameSync(file, backup);
+      fs.renameSync(temporary, file);
+      fs.rmSync(backup, { force: true });
+    } catch (error) {
+      fs.rmSync(temporary, { force: true });
+      if (!maybeLstat(file) && maybeLstat(backup)) {
+        try {
+          fs.renameSync(backup, file);
+        } catch {
+          // Keep the previous state file as a backup if it cannot be restored.
+        }
+      }
+      throw error;
+    }
+  }
+}
+
+function atomicReplacePluginEntry(source, destination) {
+  const temporary = `${destination}.${process.pid}.${Date.now()}.tmp`;
+  fs.copyFileSync(source, temporary, fs.constants.COPYFILE_EXCL);
+  try {
+    fs.renameSync(temporary, destination);
+    return;
+  } catch (renameError) {
+    const backup = `${destination}.${process.pid}.${Date.now()}.bak`;
+    try {
+      fs.renameSync(destination, backup);
+      try {
+        fs.renameSync(temporary, destination);
+      } catch (error) {
+        if (!maybeLstat(destination) && maybeLstat(backup)) fs.renameSync(backup, destination);
+        throw error;
+      }
+      fs.rmSync(backup, { force: true });
+    } catch (fallbackError) {
+      fs.rmSync(temporary, { force: true });
+      if (!maybeLstat(destination) && maybeLstat(backup)) {
+        try {
+          fs.renameSync(backup, destination);
+        } catch {
+          // Keep the backup on disk rather than destroy the last known-good entrypoint.
+        }
+      }
+      if (fallbackError !== renameError) throw fallbackError;
+      throw renameError;
+    }
+  }
+}
+
+function readPortableSeedState(file) {
+  const saved = readJson(file);
+  if (saved?.schemaVersion !== PORTABLE_PLUGIN_SEED_SCHEMA || typeof saved.plugins !== 'object' || saved.plugins === null) {
+    return { schemaVersion: PORTABLE_PLUGIN_SEED_SCHEMA, plugins: {} };
+  }
+  const plugins = {};
+  for (const [type, entry] of Object.entries(saved.plugins)) {
+    if (!PORTABLE_PLUGIN_TYPE.test(type) || !['bundled', 'preserved', 'removed'].includes(entry?.status)) continue;
+    plugins[type] = entry;
+  }
+  return { schemaVersion: PORTABLE_PLUGIN_SEED_SCHEMA, plugins };
+}
+
+/** Seeds the release's signed-plugin entrypoints into writable app data without replacing user code. */
+export async function seedBundledPlugins({ appDataDir = DIR.appData, bundledPluginsDir = path.join(DIR.app, 'portable-plugins'), log = logLine } = {}) {
+  const manifestFile = path.join(bundledPluginsDir, 'manifest.json');
+  if (!maybeLstat(manifestFile)) return { seeded: [], updated: [], preserved: [], removed: [], errors: [] };
+  const manifest = readJson(manifestFile);
+  if (manifest?.schemaVersion !== 1 || !/^[a-f0-9]{40}$/.test(manifest.commit ?? '') ||
+      !Array.isArray(manifest.plugins) || manifest.plugins.length === 0) {
+    throw new Error(`invalid bundled plugin manifest: ${manifestFile}`);
+  }
+
+  const pluginRoot = path.join(appDataDir, 'plugins', 'indexers');
+  const stateFile = path.join(appDataDir, 'portable-plugin-seed.json');
+  const seedState = readPortableSeedState(stateFile);
+  const summary = { seeded: [], updated: [], preserved: [], removed: [], errors: [] };
+  const seen = new Set();
+  fs.mkdirSync(pluginRoot, { recursive: true });
+
+  for (const plugin of manifest.plugins) {
+    const { type, version, file, sha256 } = plugin ?? {};
+    if (!PORTABLE_PLUGIN_TYPE.test(type ?? '') || file !== `indexers/${type}/index.mjs` ||
+        !PORTABLE_PLUGIN_VERSION.test(version ?? '') || !PORTABLE_PLUGIN_SHA256.test(sha256 ?? '') || seen.has(type)) {
+      throw new Error(`invalid or duplicate plugin entry in ${manifestFile}: ${JSON.stringify(plugin)}`);
+    }
+    seen.add(type);
+
+    const source = path.join(bundledPluginsDir, ...file.split('/'));
+    const sourceStat = maybeLstat(source);
+    if (!sourceStat?.isFile() || sourceStat.isSymbolicLink()) {
+      summary.errors.push(`${type}: bundled entrypoint is missing or not a regular file`);
+      log(`portable plugin ${type}: bundled entrypoint is missing or not a regular file`);
+      continue;
+    }
+    const bundledHash = await sha256OfFile(source);
+    if (bundledHash !== sha256) {
+      summary.errors.push(`${type}: bundled entrypoint SHA-256 does not match manifest`);
+      log(`portable plugin ${type}: bundled entrypoint SHA-256 does not match manifest`);
+      continue;
+    }
+
+    const destinationDir = path.join(pluginRoot, type);
+    const destination = path.join(destinationDir, 'index.mjs');
+    const prior = seedState.plugins[type];
+
+    try {
+      if (prior?.status === 'preserved' || prior?.status === 'removed') continue;
+
+      if (prior?.status === 'bundled') {
+        const directoryStat = maybeLstat(destinationDir);
+        if (!directoryStat) {
+          seedState.plugins[type] = { ...prior, status: 'removed' };
+          summary.removed.push(type);
+          log(`portable plugin ${type}: previously bundled plugin was removed; it will stay removed`);
+          continue;
+        }
+        const entryStat = maybeLstat(destination);
+        if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() || !entryStat?.isFile() || entryStat.isSymbolicLink()) {
+          seedState.plugins[type] = { ...prior, status: 'preserved' };
+          summary.preserved.push(type);
+          log(`portable plugin ${type}: existing plugin files are not a plain bundled entrypoint; preserving them`);
+          continue;
+        }
+        const installedHash = await sha256OfFile(destination);
+        if (installedHash !== prior.sha256) {
+          seedState.plugins[type] = { ...prior, status: 'preserved' };
+          summary.preserved.push(type);
+          log(`portable plugin ${type}: existing entrypoint differs from the previous bundled version; preserving the installed or updated plugin`);
+          continue;
+        }
+        if (installedHash !== bundledHash) {
+          atomicReplacePluginEntry(source, destination);
+          summary.updated.push(type);
+          log(`portable plugin ${type}: updated untouched bundled entrypoint ${prior.version} -> ${version}`);
+        }
+        seedState.plugins[type] = { status: 'bundled', version, sha256: bundledHash };
+        continue;
+      }
+
+      // A plugin installed before this build, even with the same type, belongs to the user.
+      if (maybeLstat(destinationDir)) {
+        seedState.plugins[type] = { status: 'preserved', version: null, sha256: null };
+        summary.preserved.push(type);
+        log(`portable plugin ${type}: an existing plugin is installed; preserving it`);
+        continue;
+      }
+
+      // Stage outside the indexer scan root, then rename the complete directory into place.
+      const temporaryDir = path.join(appDataDir, `.portable-plugin-seed-${type}-${process.pid}-${Date.now()}`);
+      fs.mkdirSync(temporaryDir);
+      try {
+        fs.copyFileSync(source, path.join(temporaryDir, 'index.mjs'));
+        try {
+          fs.renameSync(temporaryDir, destinationDir);
+          seedState.plugins[type] = { status: 'bundled', version, sha256: bundledHash };
+          summary.seeded.push(type);
+          log(`portable plugin ${type} ${version}: seeded into ${destinationDir}`);
+        } catch (error) {
+          if (!maybeLstat(destinationDir)) throw error;
+          seedState.plugins[type] = { status: 'preserved', version: null, sha256: null };
+          summary.preserved.push(type);
+          log(`portable plugin ${type}: another installation appeared; preserving it`);
+        }
+      } finally {
+        fs.rmSync(temporaryDir, { recursive: true, force: true });
+      }
+    } catch (error) {
+      summary.errors.push(`${type}: ${error?.message ?? error}`);
+      log(`portable plugin ${type}: seeding failed: ${error?.message ?? error}`);
+    }
+  }
+
+  atomicWriteJson(stateFile, {
+    schemaVersion: PORTABLE_PLUGIN_SEED_SCHEMA,
+    repository: manifest.repository,
+    commit: manifest.commit,
+    plugins: seedState.plugins,
+  });
+  return summary;
 }
 
 function moveItemSameDrive(from, to) {
