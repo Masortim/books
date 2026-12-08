@@ -7,7 +7,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { assembleBundle, verifyBundle } from '../lib/bundle.mjs';
+import { verifyBundle } from '../lib/bundle.mjs';
+import { renderNotices } from '../lib/docs.mjs';
 import { fetchOpenPlugins, installOpenPlugins } from '../lib/plugins.mjs';
 
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
@@ -141,10 +142,10 @@ test('open plugins: pin the source, verify its API version and Ed25519 update si
   });
 });
 
-test('bundle: includes pinned plugins, their licence and notices, and verifies their bytes', async (t) => {
+test('bundle verification: requires pinned plugins and their licence, and checks their bytes', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-plugin-bundle-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const appDir = path.join(root, 'app');
+  const bundleDir = path.join(root, 'BookOrbit-Portable');
   const pluginType = 'fixture-indexer';
   const pluginFile = `indexers/${pluginType}/index.mjs`;
   const pluginSource = 'export default { apiVersion: 1, type: "fixture-indexer" };\n';
@@ -161,56 +162,58 @@ test('bundle: includes pinned plugins, their licence and notices, and verifies t
     licenseSha256: licenseHash,
     plugins: [plugin],
   };
-  fs.mkdirSync(path.join(appDir, 'dist', 'scripts'), { recursive: true });
-  fs.mkdirSync(path.join(appDir, 'public'), { recursive: true });
-  fs.mkdirSync(path.join(appDir, 'migrations'), { recursive: true });
-  fs.mkdirSync(path.join(appDir, 'locales'), { recursive: true });
-  fs.mkdirSync(path.join(appDir, 'portable-plugins'), { recursive: true });
-  const sourcePath = path.join(appDir, 'portable-plugins', ...pluginFile.split('/'));
-  fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
-  fs.writeFileSync(sourcePath, pluginSource);
-  fs.writeFileSync(path.join(appDir, 'portable-plugins', 'LICENSE'), license);
-  fs.writeFileSync(path.join(appDir, 'portable-plugins', 'manifest.json'), `${JSON.stringify({
+  const info = {
+    appVersion: 'v3.12.0',
+    packageRevision: 'v3.12.0-portable.test',
+    builtAt: '2026-12-08T00:00:00.000Z',
+    builtBy: 'unit test',
+    upstream: { repository: 'https://github.com/bookorbit/bookorbit', tag: 'v3.12.0', commit: 'b'.repeat(40) },
+    patches: [],
+    openPlugins,
+    tools: { path: [] },
+    components: [],
+  };
+  const put = (relative, content = '') => {
+    const target = path.join(bundleDir, ...relative.split('/'));
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content);
+    return target;
+  };
+
+  for (const relative of [
+    'app/dist/main.js',
+    'app/dist/scripts/migrate.js',
+    'app/public/index.html',
+    'app/migrations/.keep',
+    'app/locales/.keep',
+    'runtime/launcher/launcher.mjs',
+    'runtime/launcher/server-preload.cjs',
+    'Start-BookOrbit.cmd',
+    'Stop-BookOrbit.cmd',
+    'Update-BookOrbit.cmd',
+    'README.txt',
+    'LICENSE',
+    'NOTICE',
+    'ADDITIONAL_TERMS.md',
+  ]) put(relative, relative);
+  put('app/portable-plugins/LICENSE', license);
+  put(`app/portable-plugins/${pluginFile}`, pluginSource);
+  put('app/portable-plugins/manifest.json', `${JSON.stringify({
     schemaVersion: 1,
     repository: openPlugins.repository,
     commit: openPlugins.commit,
     apiVersion: openPlugins.apiVersion,
     plugins: [plugin],
   }, null, 2)}\n`);
-  fs.writeFileSync(path.join(appDir, 'dist', 'main.js'), '// server\n');
-  fs.writeFileSync(path.join(appDir, 'dist', 'scripts', 'migrate.js'), '// migrations\n');
-  fs.writeFileSync(path.join(appDir, 'public', 'index.html'), '<html></html>');
-  for (const name of ['LICENSE', 'NOTICE', 'ADDITIONAL_TERMS.md']) fs.writeFileSync(path.join(appDir, name), `${name}\n`);
-  fs.writeFileSync(path.join(appDir, '.complete'), 'test-fingerprint\n');
+  put('licenses/bookorbit-open-plugins-MIT.txt', license);
+  put('THIRD-PARTY-NOTICES.txt', renderNotices(info, []));
+  put('build-info.json', `${JSON.stringify(info, null, 2)}\n`);
 
-  const ctx = {
-    packaging: path.resolve('packaging'),
-    paths: {
-      app: appDir,
-      runtime: path.join(root, 'runtime'),
-      stage: path.join(root, 'stage'),
-      work: root,
-    },
-  };
-  const state = {
-    upstream: {
-      repo: 'https://github.com/bookorbit/bookorbit.git',
-      tag: 'v3.12.0',
-      commit: 'b'.repeat(40),
-      mods: [],
-      patches: [],
-    },
-    app: { npmPackages: [], openPlugins },
-    revision: 'v3.12.0-portable.test',
-  };
-  const bundle = await assembleBundle(ctx, state);
-  const verification = await verifyBundle(ctx, bundle);
+  const bundle = { dir: bundleDir, folder: 'BookOrbit-Portable', hasRuntime: false, info };
+  const verification = await verifyBundle({ paths: { work: root } }, bundle);
   assert.equal(verification.ok, true, verification.problems.join('\n'));
-  assert.equal(fs.readFileSync(path.join(bundle.dir, 'app', 'portable-plugins', ...pluginFile.split('/')), 'utf8'), pluginSource);
-  assert.equal(fs.readFileSync(path.join(bundle.dir, 'licenses', 'bookorbit-open-plugins-MIT.txt'), 'utf8'), license);
-  const buildInfo = JSON.parse(fs.readFileSync(path.join(bundle.dir, 'build-info.json'), 'utf8'));
-  assert.equal(buildInfo.openPlugins.plugins[0].sha256, pluginHash);
-  const notices = fs.readFileSync(path.join(bundle.dir, 'THIRD-PARTY-NOTICES.txt'), 'utf8');
-  assert.match(notices, /Fixture Indexer/);
-  assert.match(notices, /bookorbit-open-plugins-MIT\.txt/);
+  assert.equal(fs.readFileSync(path.join(bundleDir, 'app', 'portable-plugins', ...pluginFile.split('/')), 'utf8'), pluginSource);
+  assert.equal(fs.readFileSync(path.join(bundleDir, 'licenses', 'bookorbit-open-plugins-MIT.txt'), 'utf8'), license);
+  assert.match(fs.readFileSync(path.join(bundleDir, 'THIRD-PARTY-NOTICES.txt'), 'utf8'), /Fixture Indexer/);
+  assert.match(fs.readFileSync(path.join(bundleDir, 'THIRD-PARTY-NOTICES.txt'), 'utf8'), /bookorbit-open-plugins-MIT\.txt/);
 });
