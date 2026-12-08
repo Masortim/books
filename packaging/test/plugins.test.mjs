@@ -22,11 +22,14 @@ function run(command, args, options = {}) {
 async function withGitUrlRewrites(repositories, action) {
   const saved = new Map(Object.entries(process.env).filter(([name]) => name === 'GIT_CONFIG_COUNT' || /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(name)));
   for (const name of saved.keys()) delete process.env[name];
-  process.env.GIT_CONFIG_COUNT = String(repositories.length);
+  process.env.GIT_CONFIG_COUNT = String(repositories.length + 1);
   repositories.forEach(({ slug, directory }, index) => {
     process.env[`GIT_CONFIG_KEY_${index}`] = `url.${pathToFileURL(directory).href.replace(/\/$/, '')}/.insteadOf`;
     process.env[`GIT_CONFIG_VALUE_${index}`] = `https://github.com/${slug}.git`;
   });
+  // Reproduce Windows' common global setting even when this suite runs on Linux.
+  process.env[`GIT_CONFIG_KEY_${repositories.length}`] = 'core.autocrlf';
+  process.env[`GIT_CONFIG_VALUE_${repositories.length}`] = 'true';
   try {
     return await action();
   } finally {

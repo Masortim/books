@@ -103,7 +103,10 @@ export async function fetchOpenPlugins(ctx) {
     '-c', 'advice.detachedHead=false',
     'clone', '--no-checkout', spec.repo, directory,
   ]);
-  await git(['-C', directory, 'checkout', '--quiet', '--detach', spec.commit]);
+  // `git -c` on clone does not persist in the cloned repository, so apply
+  // autocrlf=false to the checkout too. The pinned hashes cover the upstream
+  // file bytes, including LICENSE line endings.
+  await git(['-c', 'core.autocrlf=false', '-C', directory, 'checkout', '--quiet', '--detach', spec.commit]);
   const commit = (await git(['-C', directory, 'rev-parse', 'HEAD'], { quiet: true })).output.trim();
   if (commit !== spec.commit) throw new Error(`open plugin commit resolved to ${commit}, expected ${spec.commit}`);
 
