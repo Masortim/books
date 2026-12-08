@@ -15,6 +15,17 @@ export function renderReadme(info) {
     component('Poppler') && 'Poppler',
     hasDjvu && 'DjVuLibre',
   ].filter(Boolean);
+  const pluginNames = (info.openPlugins?.plugins ?? []).map((plugin) => plugin.label).filter(Boolean).join(' и ');
+  const pluginNamesEnglish = (info.openPlugins?.plugins ?? []).map((plugin) => plugin.label).filter(Boolean).join(', ');
+  const pluginSection = pluginNames
+    ? `
+
+В портативную сборку заранее включены индексаторы ${pluginNames}. При первом запуске они
+копируются в data\\app\\plugins\\indexers. Подписанные обновления плагинов BookOrbit остаются
+доступны. При обновлении портативной сборки нетронутые встроенные файлы плагинов могут
+обновиться; установленные, изменённые или обновлённые пользователем плагины и удалённые
+плагины не перезаписываются и не устанавливаются повторно.`
+    : '';
 
   const modifiedDate = info.builtAt.slice(0, 10);
 
@@ -64,7 +75,7 @@ ${rule('-')}
    прямо в поле пути.
 
 Окно BookOrbit должно оставаться открытым, пока вы пользуетесь программой
-(его можно свернуть).
+(его можно свернуть).${pluginSection}
 
 
 ОСТАНОВКА
@@ -251,6 +262,7 @@ app\\patches, see ADDITIONAL_TERMS.md.
    run Update-BookOrbit.cmd (or Start-BookOrbit.cmd --update [zip]).
    If the build repository is private, set GH_TOKEN (a token with access to it)
    before starting; otherwise the update check is skipped.
+${pluginNamesEnglish ? `\nBundled indexers: ${pluginNamesEnglish}. Their signed BookOrbit update channels remain enabled; user-installed, changed, or updated plugins are preserved across portable upgrades.` : ''}
 
 All data lives in the data folder; settings are in data\\config.env.
 For access from other devices set HOST=0.0.0.0 in data\\config.env: the
@@ -322,6 +334,21 @@ export function renderNotices(info, npmPackages) {
     'BookOrbit and the database as independent programs.',
     '',
   );
+
+  if (info.openPlugins?.plugins?.length) {
+    lines.push(rule('-'), 'BookOrbit Open Plugins', rule('-'));
+    lines.push(
+      `Repository: ${info.openPlugins.repository}`,
+      `Commit:     ${info.openPlugins.commit}`,
+      `Plugin API: ${info.openPlugins.apiVersion}`,
+      `Licence:    MIT (full text: ${info.openPlugins.licenseFile})`,
+      'Bundled indexer plugins:',
+    );
+    for (const plugin of info.openPlugins.plugins) {
+      lines.push(`  ${plugin.label} (${plugin.type}) ${plugin.version}`, `    SHA-256: ${plugin.sha256}`);
+    }
+    lines.push('The signed plugin update channels remain in each bundled entrypoint.', '');
+  }
 
   for (const component of info.components) {
     lines.push(rule('-'), component.name, rule('-'));

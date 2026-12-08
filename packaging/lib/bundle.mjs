@@ -14,6 +14,9 @@ const MAX_RELATIVE_PATH = 170;
 export async function assembleBundle(ctx, state) {
   const { upstream, app, runtime } = state;
   if (!upstream || !app) throw new Error('Stages "upstream" and "app" have to run before "assemble".');
+  if (!Array.isArray(app.openPlugins?.plugins) || app.openPlugins.plugins.length === 0) {
+    throw new Error('The verified open indexer plugins have not been installed into the application bundle.');
+  }
   if (!fs.existsSync(path.join(ctx.paths.app, '.complete'))) throw new Error(`The application folder ${ctx.paths.app} is incomplete.`);
   const hasRuntime = Boolean(runtime) && fs.existsSync(path.join(ctx.paths.runtime, '.complete'));
   if (IS_WIN && !hasRuntime) throw new Error('Stage "runtime" has to run before "assemble".');
@@ -28,6 +31,11 @@ export async function assembleBundle(ctx, state) {
     for (const name of ['node', 'pgsql', 'tools']) copyDir(path.join(ctx.paths.runtime, name), path.join(dir, 'runtime', name));
     copyDir(path.join(ctx.paths.runtime, 'licenses'), path.join(dir, 'licenses'));
   }
+  // Keep a copy beside the other third-party licence texts; the application also carries its
+  // runtime plugin bundle and a local copy of this licence.
+  const pluginLicense = path.join(ctx.paths.app, 'portable-plugins', 'LICENSE');
+  const bundleLicenses = mkdirp(path.join(dir, 'licenses'));
+  fs.copyFileSync(pluginLicense, path.join(bundleLicenses, 'bookorbit-open-plugins-MIT.txt'));
 
   const launcherSource = path.join(ctx.packaging, 'launcher');
   const launcherTarget = mkdirp(path.join(dir, 'runtime', 'launcher'));
@@ -50,6 +58,7 @@ export async function assembleBundle(ctx, state) {
     upstream: { repository: upstream.repo.replace(/\.git$/, ''), tag: upstream.tag, commit: upstream.commit },
     mods: upstream.mods ?? [],
     patches: upstream.patches ?? [],
+    openPlugins: app.openPlugins,
     packageRevision: revision,
     builtAt: new Date().toISOString(),
     builtBy: process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
@@ -121,6 +130,48 @@ export async function verifyBundle(ctx, bundle) {
     if (entry.sha256 && fs.existsSync(full)) {
       const actual = await hashFile(full);
       if (actual !== entry.sha256) problems.push(`checksum mismatch for ${rel}: expected ${entry.sha256}, got ${actual}`);
+    }
+  }
+  const openPlugins = bundle.info.openPlugins;
+  if (!Array.isArray(openPlugins?.plugins) || openPlugins.plugins.length === 0) {
+    problems.push('build-info.json has no bundled open indexer plugins');
+  } else {
+    required.push('app/portable-plugins/manifest.json', 'app/portable-plugins/LICENSE', 'licenses/bookorbit-open-plugins-MIT.txt');
+    const manifestFile = path.join(dir, 'app', 'portable-plugins', 'manifest.json');
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+      const expectedPlugins = openPlugins.plugins.map(({ type, label, version, file, sha256 }) => ({ type, label, version, file, sha256 }));
+      if (manifest.schemaVersion !== 1 || manifest.commit !== openPlugins.commit || manifest.apiVersion !== openPlugins.apiVersion ||
+          JSON.stringify(manifest.plugins) !== JSON.stringify(expectedPlugins)) {
+        problems.push('app/portable-plugins/manifest.json does not match build-info.json');
+      }
+    } catch (error) {
+      problems.push(`cannot read app/portable-plugins/manifest.json: ${error?.message ?? error}`);
+    }
+    if (openPlugins.license !== 'MIT' || !/^[a-f0-9]{64}$/.test(openPlugins.licenseSha256 ?? '')) {
+      problems.push('build-info.json has invalid open-plugin licence metadata');
+    } else {
+      for (const rel of ['app/portable-plugins/LICENSE', 'licenses/bookorbit-open-plugins-MIT.txt']) {
+        const license = path.join(dir, ...rel.split('/'));
+        if (fs.existsSync(license)) {
+          const actual = await hashFile(license);
+          if (actual !== openPlugins.licenseSha256) problems.push(`checksum mismatch for ${rel}: expected ${openPlugins.licenseSha256}, got ${actual}`);
+        }
+      }
+    }
+    for (const plugin of openPlugins.plugins) {
+      if (!/^[a-z0-9][a-z0-9-]{0,29}$/.test(plugin.type ?? '') || plugin.file !== `indexers/${plugin.type}/index.mjs` ||
+          !/^[a-f0-9]{64}$/.test(plugin.sha256 ?? '')) {
+        problems.push(`invalid bundled plugin entry in build-info.json: ${plugin.file}`);
+        continue;
+      }
+      const rel = `app/portable-plugins/${plugin.file}`;
+      required.push(rel);
+      const full = path.join(dir, ...rel.split('/'));
+      if (fs.existsSync(full)) {
+        const actual = await hashFile(full);
+        if (actual !== plugin.sha256) problems.push(`checksum mismatch for ${rel}: expected ${plugin.sha256}, got ${actual}`);
+      }
     }
   }
   if (bundle.hasRuntime) {

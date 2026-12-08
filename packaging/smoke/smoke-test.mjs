@@ -621,6 +621,26 @@ async function main() {
   });
   if (!token) throw new Error('setup failed; the remaining checks cannot run');
 
+  await check('prebundled open indexers load and expose their signed update channels', async () => {
+    const bundled = buildInfo.openPlugins?.plugins ?? [];
+    expect(bundled.length > 0, 'build-info.json has no prebundled open indexers');
+    const response = await api('GET', '/admin/request-indexers/adapters');
+    expect(response.status === 200, `HTTP ${response.status} ${response.text.slice(0, 300)}`);
+    expect(Array.isArray(response.json?.pluginFailures) && response.json.pluginFailures.length === 0, `plugin load failures: ${JSON.stringify(response.json?.pluginFailures)}`);
+    const adapters = new Map((response.json?.adapters ?? []).map((adapter) => [adapter.type, adapter]));
+    const seedState = JSON.parse(fs.readFileSync(path.join(root, 'data', 'app', 'portable-plugin-seed.json'), 'utf8'));
+    for (const plugin of bundled) {
+      const adapter = adapters.get(plugin.type);
+      expect(adapter && adapter.builtIn === false, `${plugin.type} was not registered as a plugin adapter`);
+      expect(adapter.version === plugin.version && adapter.updateable === true, `${plugin.type} lost its version or signed update channel`);
+      expect(seedState.plugins?.[plugin.type]?.status === 'bundled', `${plugin.type} was not recorded as a bundled seed`);
+      const entrypoint = path.join(root, 'data', 'app', 'plugins', 'indexers', plugin.type, 'index.mjs');
+      const actual = crypto.createHash('sha256').update(fs.readFileSync(entrypoint)).digest('hex');
+      expect(actual === plugin.sha256, `${plugin.type} bytes in data/app do not match the release manifest`);
+    }
+    return `${bundled.map((plugin) => `${plugin.label} ${plugin.version}`).join(', ')} loaded with update channels enabled`;
+  });
+
   await check('reported version matches the build', async () => {
     const response = await api('GET', '/app-info');
     expect(response.status === 200, `HTTP ${response.status}`);
@@ -1140,6 +1160,12 @@ async function main() {
         const simulatedOld = { ...buildInfo, appVersion: 'v3.7.0', packageRevision: 'v3.7.0-portable.0' };
         fs.writeFileSync(p.buildInfo, `${JSON.stringify(simulatedOld, null, 2)}\n`);
 
+        const pluginToPreserve = buildInfo.openPlugins?.plugins?.[0];
+        expect(pluginToPreserve, 'the build does not list any bundled plugin to preserve');
+        const pluginFile = path.join(root, 'data', 'app', 'plugins', 'indexers', pluginToPreserve.type, 'index.mjs');
+        const preservedPluginMarker = '\n// smoke test: user-installed plugin update must survive portable self-update\n';
+        fs.appendFileSync(pluginFile, preservedPluginMarker);
+
         let runningBeforeUpdate = null;
         if (IS_WIN) {
           runningBeforeUpdate = await startInOwnWindow();
@@ -1189,6 +1215,12 @@ async function main() {
         const afterUpdate = await startLauncher();
         base = afterUpdate.lock.localUrl;
         await login(credentials);
+        expect(fs.readFileSync(pluginFile, 'utf8').includes(preservedPluginMarker), 'portable self-update overwrote an updated plugin entrypoint');
+        const seedState = JSON.parse(fs.readFileSync(path.join(root, 'data', 'app', 'portable-plugin-seed.json'), 'utf8'));
+        expect(seedState.plugins?.[pluginToPreserve.type]?.status === 'preserved', 'portable self-update did not mark the user-updated plugin as preserved');
+        const pluginAdapters = await api('GET', '/admin/request-indexers/adapters');
+        const preservedAdapter = (pluginAdapters.json?.adapters ?? []).find((adapter) => adapter.type === pluginToPreserve.type);
+        expect(preservedAdapter?.updateable === true, `${pluginToPreserve.type} update channel did not survive portable self-update`);
         const mainBooks = await listBooks(libraryId);
         expect(mainBooks.length === books.length, `${mainBooks.length} books after update, expected ${books.length}`);
         if (otherLibraryId && fixtures.otherDrive) {
@@ -1208,7 +1240,7 @@ async function main() {
           );
         }
         await stopWithCommand();
-        return `updated running v3.7.0-portable.0 -> ${updatedInfo.packageRevision} (${autoBackups[0]}), all books and multi-drive library intact`;
+        return `updated running v3.7.0-portable.0 -> ${updatedInfo.packageRevision} (${autoBackups[0]}), all books and multi-drive library intact; preserved the user-updated ${pluginToPreserve.type} plugin and its signed update channel`;
       } catch (error) {
         if (IS_WIN) await killStrays();
         throw error;

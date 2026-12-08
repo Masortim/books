@@ -12,10 +12,11 @@ import { fileURLToPath } from 'node:url';
 
 import { portableUpdateSourceMod } from './portable-update-source.mjs';
 import { windowsDrivesMod } from './windows-drives.mjs';
+import { windowsPluginPathMod } from './windows-plugin-path.mjs';
 
 const MODS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
-export const PORTABLE_MODS = [windowsDrivesMod, portableUpdateSourceMod];
+export const PORTABLE_MODS = [windowsDrivesMod, portableUpdateSourceMod, windowsPluginPathMod];
 
 export function listModEngineFiles() {
   return fs

@@ -1,6 +1,7 @@
 // Unit tests for launcher and documentation logic that can run without Windows.
 // Run with: node --test packaging/test/launcher.test.mjs
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -20,6 +21,7 @@ import {
   parseGithubRepoSlug,
   parsePortableReleaseTag,
   removeDriveLinks,
+  seedBundledPlugins,
 } from '../launcher/launcher.mjs';
 import { cachedAppMatchesUpstream } from '../lib/app.mjs';
 import { hashFile } from '../lib/util.mjs';
@@ -180,6 +182,18 @@ test('docs: README and notices state the modified-version notice and multi-drive
     builtBy: 'local build',
     tools: { path: ['runtime/tools/djvulibre/bin'] },
     components: [{ name: 'Node.js', version: '26.12.1', license: 'MIT', source: 'https://nodejs.org' }],
+    openPlugins: {
+      repository: 'https://github.com/orbit-plugins/bookorbit-open-plugins',
+      commit: 'f7e1992404251e7c34f86755940932edc6c744bf',
+      apiVersion: 1,
+      license: 'MIT',
+      licenseFile: 'licenses/bookorbit-open-plugins-MIT.txt',
+      licenseSha256: 'c'.repeat(64),
+      plugins: [
+        { type: 'librivox', label: 'LibriVox', version: '1.1.0', file: 'indexers/librivox/index.mjs', sha256: 'a'.repeat(64) },
+        { type: 'project-gutenberg', label: 'Project Gutenberg', version: '1.1.0', file: 'indexers/project-gutenberg/index.mjs', sha256: 'b'.repeat(64) },
+      ],
+    },
   };
   const readme = renderReadme(info);
   const notices = renderNotices(info, [{ name: 'pg', version: '8.0.0', license: 'MIT' }]);
@@ -189,10 +203,17 @@ test('docs: README and notices state the modified-version notice and multi-drive
   assert.match(readme, /МОДИФИЦИРОВАННАЯ/);
   assert.match(readme, /2026-11-10/);
   assert.match(readme, /любого локального диска/);
+  assert.match(readme, /LibriVox/);
+  assert.match(readme, /Project Gutenberg/);
+  assert.match(readme, /не перезаписываются/);
   assert.match(readme, /app\\patches/);
 
   assert.doesNotMatch(notices, /\bunmodified\b/i);
   assert.match(notices, /modified on 2026-11-10/);
+  assert.match(notices, /BookOrbit Open Plugins/);
+  assert.match(notices, /bookorbit-open-plugins-MIT/);
+  assert.match(notices, /f7e1992404251e7c34f86755940932edc6c744bf/);
+  assert.match(notices, /Project Gutenberg/);
   assert.match(notices, /bookorbit-windows-drives\.patch/);
   assert.match(readme, /Update-BookOrbit\.cmd/);
   // Remote access over the network and the internet is documented in both languages.
@@ -200,6 +221,117 @@ test('docs: README and notices state the modified-version notice and multi-drive
   assert.match(readme, /брандмауэр/i);
   assert.match(readme, /проброс/i);
   assert.match(readme, /port forwarding/i);
+});
+
+function writeBundledPlugins(root, entries, { commit = 'a'.repeat(40) } = {}) {
+  const plugins = entries.map(({ type, version, source }) => {
+    const file = `indexers/${type}/index.mjs`;
+    const target = path.join(root, 'portable-plugins', ...file.split('/'));
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, source);
+    return {
+      type,
+      label: type,
+      version,
+      file,
+      sha256: crypto.createHash('sha256').update(source).digest('hex'),
+    };
+  });
+  const directory = path.join(root, 'portable-plugins');
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, 'manifest.json'), `${JSON.stringify({
+    schemaVersion: 1,
+    repository: 'https://github.com/orbit-plugins/bookorbit-open-plugins',
+    commit,
+    apiVersion: 1,
+    plugins,
+  }, null, 2)}\n`);
+  return { directory, plugins };
+}
+
+test('portable plugins: seed first-run copies but preserve plugins already installed by the user', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-portable-plugin-seed-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const appDataDir = path.join(root, 'data', 'app');
+  fs.mkdirSync(appDataDir, { recursive: true });
+  const installed = path.join(appDataDir, 'plugins', 'indexers', 'librivox', 'index.mjs');
+  fs.mkdirSync(path.dirname(installed), { recursive: true });
+  fs.writeFileSync(installed, 'export default { type: "librivox", version: "0.9.0" };\n');
+
+  const first = writeBundledPlugins(root, [
+    { type: 'librivox', version: '1.1.0', source: 'export default { type: "librivox", version: "1.1.0" };\n' },
+    { type: 'project-gutenberg', version: '1.1.0', source: 'export default { type: "project-gutenberg", version: "1.1.0" };\n' },
+  ]);
+  const logs = [];
+  const summary = await seedBundledPlugins({ appDataDir, bundledPluginsDir: first.directory, log: (line) => logs.push(line) });
+  assert.deepEqual(summary.seeded, ['project-gutenberg']);
+  assert.deepEqual(summary.preserved, ['librivox']);
+  assert.equal(fs.readFileSync(installed, 'utf8'), 'export default { type: "librivox", version: "0.9.0" };\n');
+  assert.equal(
+    fs.readFileSync(path.join(appDataDir, 'plugins', 'indexers', 'project-gutenberg', 'index.mjs'), 'utf8'),
+    'export default { type: "project-gutenberg", version: "1.1.0" };\n',
+  );
+  const state = JSON.parse(fs.readFileSync(path.join(appDataDir, 'portable-plugin-seed.json'), 'utf8'));
+  assert.equal(state.plugins.librivox.status, 'preserved');
+  assert.equal(state.plugins['project-gutenberg'].status, 'bundled');
+  assert.ok(logs.some((line) => line.includes('preserving it')));
+});
+
+test('portable plugins: upgrade untouched bundled copies, preserve user updates, and remember removals', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-portable-plugin-update-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const appDataDir = path.join(root, 'data', 'app');
+  fs.mkdirSync(appDataDir, { recursive: true });
+
+  const first = writeBundledPlugins(root, [
+    { type: 'librivox', version: '1.1.0', source: 'export default { type: "librivox", version: "1.1.0" };\n' },
+    { type: 'project-gutenberg', version: '1.1.0', source: 'export default { type: "project-gutenberg", version: "1.1.0" };\n' },
+  ]);
+  const initial = await seedBundledPlugins({ appDataDir, bundledPluginsDir: first.directory, log: () => {} });
+  assert.deepEqual(initial.seeded, ['librivox', 'project-gutenberg']);
+
+  const userUpdated = path.join(appDataDir, 'plugins', 'indexers', 'project-gutenberg', 'index.mjs');
+  fs.appendFileSync(userUpdated, '\n// signed plugin update installed by the user\n');
+  const bundledEntry = path.join(appDataDir, 'plugins', 'indexers', 'librivox', 'index.mjs');
+
+  const second = writeBundledPlugins(root, [
+    { type: 'librivox', version: '1.2.0', source: 'export default { type: "librivox", version: "1.2.0" };\n' },
+    { type: 'project-gutenberg', version: '1.2.0', source: 'export default { type: "project-gutenberg", version: "1.2.0" };\n' },
+  ], { commit: 'b'.repeat(40) });
+  const upgraded = await seedBundledPlugins({ appDataDir, bundledPluginsDir: second.directory, log: () => {} });
+  assert.deepEqual(upgraded.updated, ['librivox']);
+  assert.deepEqual(upgraded.preserved, ['project-gutenberg']);
+  assert.match(fs.readFileSync(bundledEntry, 'utf8'), /1\.2\.0/);
+  assert.match(fs.readFileSync(userUpdated, 'utf8'), /signed plugin update installed by the user/);
+  assert.doesNotMatch(fs.readFileSync(userUpdated, 'utf8'), /1\.2\.0/);
+
+  fs.rmSync(path.dirname(bundledEntry), { recursive: true, force: true });
+  const third = writeBundledPlugins(root, [
+    { type: 'librivox', version: '1.3.0', source: 'export default { type: "librivox", version: "1.3.0" };\n' },
+    { type: 'project-gutenberg', version: '1.3.0', source: 'export default { type: "project-gutenberg", version: "1.3.0" };\n' },
+  ], { commit: 'c'.repeat(40) });
+  const afterRemoval = await seedBundledPlugins({ appDataDir, bundledPluginsDir: third.directory, log: () => {} });
+  assert.deepEqual(afterRemoval.removed, ['librivox']);
+  assert.equal(fs.existsSync(path.dirname(bundledEntry)), false);
+  const repeated = await seedBundledPlugins({ appDataDir, bundledPluginsDir: third.directory, log: () => {} });
+  assert.deepEqual(repeated.seeded, []);
+  assert.equal(fs.existsSync(path.dirname(bundledEntry)), false);
+});
+
+test('portable plugins: reject a bundled entrypoint whose bytes do not match its manifest', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-portable-plugin-corrupt-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const appDataDir = path.join(root, 'data', 'app');
+  fs.mkdirSync(appDataDir, { recursive: true });
+  const bundle = writeBundledPlugins(root, [
+    { type: 'librivox', version: '1.1.0', source: 'export default { type: "librivox" };\n' },
+  ]);
+  fs.appendFileSync(path.join(bundle.directory, 'indexers', 'librivox', 'index.mjs'), '// corrupt\n');
+  const logs = [];
+  const summary = await seedBundledPlugins({ appDataDir, bundledPluginsDir: bundle.directory, log: (line) => logs.push(line) });
+  assert.deepEqual(summary.errors, ['librivox: bundled entrypoint SHA-256 does not match manifest']);
+  assert.equal(fs.existsSync(path.join(appDataDir, 'plugins', 'indexers', 'librivox')), false);
+  assert.ok(logs.some((line) => line.includes('SHA-256')));
 });
 
 test('version comparison: detects newer upstream releases and newer portable revisions', () => {

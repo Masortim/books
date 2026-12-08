@@ -5,6 +5,26 @@
     "tag": "v3.12.0",
     "commit": "48148657b81194c82f5368d5b78a68339d5014cb"
   },
+  "openPlugins": {
+    "repo": "https://github.com/orbit-plugins/bookorbit-open-plugins.git",
+    "commit": "f7e1992404251e7c34f86755940932edc6c744bf",
+    "license": "MIT",
+    "licenseSha256": "cffc8b9ae8014d2d454731a8e2f4078b193767849fc917af3050b85c3922f92f",
+    "plugins": [
+      {
+        "type": "librivox",
+        "version": "1.1.0",
+        "file": "indexers/librivox/index.mjs",
+        "sha256": "93aff79339edc7968b95a38c02c253f7c3e9f3edbb9c22cdbb581ce2828ede71"
+      },
+      {
+        "type": "project-gutenberg",
+        "version": "1.1.0",
+        "file": "indexers/project-gutenberg/index.mjs",
+        "sha256": "f263ec439384e57024b7ec1c957400b9f0958820c174884de402a23fb1234adb"
+      }
+    ]
+  },
   "//mods": "Portable modifications live in packaging/mods/ as symbol-anchored modules so upstream updates do not collide on line numbers; build.mjs exports the exact git diff to app/patches/bookorbit-portable.patch inside every archive.",
   "node": {
     "version": "26.13.1",
