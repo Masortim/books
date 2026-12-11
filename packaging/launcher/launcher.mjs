@@ -408,6 +408,89 @@ function randomReadableToken() {
   return token;
 }
 
+/**
+ * Replicates BookOrbit's AES-256-GCM credential encryption
+ * (server/src/common/secrets/aes-gcm-secret.ts) so the launcher can seed an encrypted Prowlarr
+ * API key without round-tripping it through the running server:
+ *   blob = base64( iv(12) | authTag(16) | ciphertext )
+ * where the key is the 64-hex-character BOOK_REQUEST_ENCRYPTION_KEY (32 bytes).
+ */
+export function parseAesGcmKey(keyHex) {
+  const value = String(keyHex ?? '');
+  return value.length === 64 && /^[0-9a-f]+$/i.test(value) ? value : null;
+}
+
+export function encryptAesGcm(keyHex, plaintext) {
+  const key = Buffer.from(String(keyHex), 'hex');
+  if (key.length !== 32) throw new Error('BOOK_REQUEST_ENCRYPTION_KEY must be 64 hex characters (32 bytes)');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(String(plaintext), 'utf8'), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString('base64');
+}
+
+/**
+ * Decides the Prowlarr indexer-manager row to seed, or null when Prowlarr is not configured.
+ * Returns { error } when the inputs are present but unusable, so the caller can log and skip.
+ */
+export function resolveProwlarrSeed({ prowlarrUrl, prowlarrApiKey, prowlarrAllowPrivate, encryptionKey }) {
+  if (!prowlarrUrl || !prowlarrApiKey) return null;
+  let baseUrl;
+  try {
+    baseUrl = new URL(String(prowlarrUrl));
+  } catch {
+    return { error: 'invalid-url' };
+  }
+  if (!/^https?:$/i.test(baseUrl.protocol)) return { error: 'invalid-url' };
+  const key = parseAesGcmKey(encryptionKey);
+  if (!key) return { error: 'missing-encryption-key' };
+  // A Prowlarr instance is almost always on the LAN; default to allowing private addresses so the
+  // source works out of the box, and let PROWLARR_ALLOW_PRIVATE=0 opt out.
+  const allowPrivate = !/^(0|false|no|off)$/i.test(String(prowlarrAllowPrivate ?? '').trim());
+  return {
+    name: 'Prowlarr',
+    type: 'prowlarr',
+    baseUrl: baseUrl.href.replace(/\/+$/, ''),
+    credentialsEnc: encryptAesGcm(key, String(prowlarrApiKey)),
+    allowPrivateAddress: allowPrivate,
+  };
+}
+
+/** Seeds a Prowlarr indexer manager on first run when PROWLARR_URL/PROWLARR_API_KEY are set. */
+export async function seedProwlarrManager(config, pgPort) {
+  const plan = resolveProwlarrSeed({
+    prowlarrUrl: config.values.get('PROWLARR_URL'),
+    prowlarrApiKey: config.values.get('PROWLARR_API_KEY'),
+    prowlarrAllowPrivate: config.values.get('PROWLARR_ALLOW_PRIVATE'),
+    encryptionKey: config.values.get('BOOK_REQUEST_ENCRYPTION_KEY'),
+  });
+  if (!plan) return { seeded: false, reason: 'not-configured' };
+  if (plan.error) {
+    logLine(`prowlarr seed skipped: ${plan.error}`);
+    return { seeded: false, reason: plan.error };
+  }
+  const sql = [
+    'INSERT INTO request_indexer_managers',
+    '  (name, type, enabled, base_url, credentials_enc, allow_private_address, sync_new_indexers, per_indexer_timeout_seconds, overall_search_budget_seconds, auto_expand_categories, inherit_seed_limits)',
+    "SELECT 'Prowlarr', 'prowlarr', true, :'url', :'cred', :'priv'::boolean, true, 20, 60, false, true",
+    "WHERE NOT EXISTS (SELECT 1 FROM request_indexer_managers WHERE lower(name) = 'prowlarr');",
+  ].join(' ');
+  const result = await runPg(
+    config,
+    'psql',
+    [
+      ...psqlArgs(pgPort, 'bookorbit'),
+      '-v', `url=${plan.baseUrl}`,
+      '-v', `cred=${plan.credentialsEnc}`,
+      '-v', `priv=${plan.allowPrivateAddress ? 'true' : 'false'}`,
+      '-c', sql,
+    ],
+    { timeoutMs: 30000 },
+  );
+  logLine(`prowlarr seed: exit=${result.code}${result.code === 0 ? ' (seeded)' : ` error=${result.output.trim().slice(0, 200)}`}`);
+  return { seeded: result.code === 0, reason: result.code === 0 ? 'ok' : 'psql-error' };
+}
+
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -850,7 +933,7 @@ function codePageLabel(codePage) {
 // Configuration
 // ---------------------------------------------------------------------------------------------
 
-function configTemplate({ port, jwtSecret, setupToken, dbPassword }) {
+function configTemplate({ port, jwtSecret, setupToken, dbPassword, encryptionKey }) {
   return [
     '# BookOrbit portable - настройки / settings',
     '# Строки, начинающиеся с #, игнорируются. После изменения перезапустите BookOrbit.',
@@ -897,11 +980,23 @@ function configTemplate({ port, jwtSecret, setupToken, dbPassword }) {
     '# например LOG_LEVEL=debug или TZ=Europe/Moscow.',
     '# Any other BookOrbit environment variable can be added here.',
     '',
+    '# --- Prowlarr (опционально): нативная интеграция BookOrbit через протокол Torznab ---',
+    "# Заполните URL и API-ключ вашего Prowlarr, перезапустите BookOrbit — источник появится",
+    '# автоматически (Prowlarr синхронизирует свои трекеры сам). Если Prowlarr в локальной сети,',
+    '# оставьте PROWLARR_ALLOW_PRIVATE=1 (адрес вида http://192.168.x.x или http://prowlarr:9696).',
+    '# Prowlarr (optional): BookOrbit speaks the Torznab protocol natively; set the URL and API',
+    '# key, restart, and the source appears automatically. Set PROWLARR_ALLOW_PRIVATE=1 when',
+    '# Prowlarr runs on your LAN (http://192.168.x.x or http://prowlarr:9696).',
+    '#PROWLARR_URL=http://prowlarr:9696',
+    '#PROWLARR_API_KEY=your-prowlarr-api-key',
+    '#PROWLARR_ALLOW_PRIVATE=1',
+    '',
     '# --- Секреты, созданы автоматически. Не публикуйте и не меняйте без необходимости. ---',
     '# --- Secrets, generated automatically. Keep them private. ---',
     `JWT_SECRET=${jwtSecret}`,
     `SETUP_BOOTSTRAP_TOKEN=${setupToken}`,
     `POSTGRES_PASSWORD=${dbPassword}`,
+    `BOOK_REQUEST_ENCRYPTION_KEY=${encryptionKey}`,
     '',
   ].join('\r\n');
 }
@@ -1030,7 +1125,7 @@ async function loadConfig() {
   let created = false;
   if (!fs.existsSync(FILE.config)) {
     const port = await findFreePort(DEFAULT_APP_PORT);
-    const text = configTemplate({ port, jwtSecret: randomSecret(48), setupToken: randomReadableToken(), dbPassword: randomSecret(24) });
+    const text = configTemplate({ port, jwtSecret: randomSecret(48), setupToken: randomReadableToken(), dbPassword: randomSecret(24), encryptionKey: randomSecret(32) });
     // The BOM keeps Notepad from re-saving the Cyrillic comments in a legacy code page.
     fs.writeFileSync(FILE.config, `\uFEFF${text}`, 'utf8');
     created = true;
@@ -1043,6 +1138,7 @@ async function loadConfig() {
     ['JWT_SECRET', () => randomSecret(48)],
     ['SETUP_BOOTSTRAP_TOKEN', () => randomReadableToken()],
     ['POSTGRES_PASSWORD', () => randomSecret(24)],
+    ['BOOK_REQUEST_ENCRYPTION_KEY', () => randomSecret(32)],
   ]) {
     if (!values.get(key)) {
       // The database password cannot be re-invented once the cluster exists.
@@ -1145,6 +1241,10 @@ function buildServerEnv(config, pgPort) {
   }
   env.JWT_SECRET = config.values.get('JWT_SECRET');
   env.SETUP_BOOTSTRAP_TOKEN = config.setupToken;
+  // Required by BookOrbit to store encrypted indexer/download-client credentials (AES-256-GCM).
+  if (config.values.get('BOOK_REQUEST_ENCRYPTION_KEY')) {
+    env.BOOK_REQUEST_ENCRYPTION_KEY = config.values.get('BOOK_REQUEST_ENCRYPTION_KEY');
+  }
   if (tools.ffmpeg && !config.values.has('FFMPEG_PATH')) env.FFMPEG_PATH = tools.ffmpeg;
   if (tools.ffprobe && !config.values.has('FFPROBE_PATH')) env.FFPROBE_PATH = tools.ffprobe;
   const koreaderPlugin = path.join(DIR.app, 'koreader-plugin', 'bookorbit.koplugin');
@@ -1739,6 +1839,13 @@ async function startMain(options) {
     sayPart(`${t('stepMigrate')} `);
     await runMigrations(env);
     say(t('ok'));
+
+    // Prowlarr (optional): seed a Torznab indexer manager when configured. Never blocks startup.
+    try {
+      await seedProwlarrManager(config, pgPort);
+    } catch (error) {
+      logLine(`prowlarr seed failed: ${error?.message ?? error}`);
+    }
 
     // --- server ---
     sayPart(`${t('stepServer')} `);
