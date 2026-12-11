@@ -17,6 +17,27 @@ export function renderReadme(info) {
   ].filter(Boolean);
   const pluginNames = (info.openPlugins?.plugins ?? []).map((plugin) => plugin.label).filter(Boolean).join(' и ');
   const pluginNamesEnglish = (info.openPlugins?.plugins ?? []).map((plugin) => plugin.label).filter(Boolean).join(', ');
+  const prowlarrSection = `
+${rule('=')}
+ПОДКЛЮЧЕНИЕ PROWLARR (через протокол Torznab)
+${rule('=')}
+BookOrbit поддерживает Prowlarr нативно через протокол Torznab: Prowlarr выступает
+менеджером индексаторов и сам синхронизирует свои трекеры (торренты, usenet) в BookOrbit.
+Чтобы подключить Prowlarr, задайте в файле настроек config.env две переменные и перезапустите
+BookOrbit:
+
+  PROWLARR_URL=http://prowlarr:9696
+  PROWLARR_API_KEY=ваш-api-ключ-prowlarr
+  # PROWLARR_ALLOW_PRIVATE=1   раскомментируйте, если Prowlarr в локальной сети
+
+При следующем запуске лаунчер сам создаст источник «Prowlarr» с зашифрованным ключом
+(ключ шифрования BOOK_REQUEST_ENCRYPTION_KEY создаётся автоматически). Индексаторы Prowlarr
+появятся в BookOrbit автоматически после синхронизации.
+
+Другой способ — добавить источник вручную в интерфейсе: Настройки -> Сервер -> Запросы ->
+добавить источник Prowlarr, указать базовый URL и API-ключ. Если Prowlarr открыт по локальному
+адресу, включите «Allow private addresses». Подробнее: ${upstream}.
+`;
   const pluginSection = pluginNames
     ? `
 
@@ -75,7 +96,7 @@ ${rule('-')}
    прямо в поле пути.
 
 Окно BookOrbit должно оставаться открытым, пока вы пользуетесь программой
-(его можно свернуть).${pluginSection}
+(его можно свернуть).${pluginSection}${prowlarrSection}
 
 
 ОСТАНОВКА
