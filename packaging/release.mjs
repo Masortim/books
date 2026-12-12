@@ -20,6 +20,11 @@ const pkg = state.package;
 if (!pkg?.zip || !fs.existsSync(pkg.zip)) throw new Error('No archive to publish: run the build first.');
 if (!smoke?.ok || !verification?.ok) throw new Error('Refusing to publish: the archive has not passed verification and the smoke test.');
 
+const sources = readJson(path.join(REPO, 'packaging', 'sources.json'));
+if (!smoke.prowlarr || smoke.prowlarr.version !== sources.prowlarr.version || smoke.prowlarr.dotnet !== sources.dotnet.version) {
+  throw new Error('Refusing to publish: Prowlarr and the pinned .NET were not tested together in this archive.');
+}
+
 const dryRun = process.argv.includes('--dry-run');
 const repository = process.env.GITHUB_REPOSITORY;
 const gh = (args, options = {}) => sh('gh', args, { logName: 'release', ...options });
@@ -59,6 +64,8 @@ const notes = `**Неофициальная модифицированная** �
 Работает без установки и без Docker: в архиве уже есть всё необходимое. В сборку включён патч поддержки всех локальных дисков Windows (\`app\\patches\` в архиве): папки и книги можно добавлять в библиотеку с любого диска компьютера, а не только с того диска, где лежит программа.
 Авторы BookOrbit эту сборку не выпускали и поддержку по ней не оказывают.
 ${pluginNames ? `В архив заранее включены индексаторы ${pluginNames}. Сохранены их подписанные каналы обновлений; плагины, установленные или обновлённые пользователем, не перезаписываются при обновлении портативной сборки.` : ''}
+
+**Prowlarr уже настроен.** BookOrbit запускает локальный Prowlarr ${smoke.prowlarr.version} на встроенной .NET ${smoke.prowlarr.dotnet} и подключает Internet Archive. Отдельная установка, ввод адреса и API-ключа не нужны. Адрес интерфейса Prowlarr указан в окне запуска. Заданные ранее настройки внешнего Prowlarr имеют приоритет.
 
 ## Как пользоваться
 

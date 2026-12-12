@@ -60,5 +60,26 @@
   },
   "djvulibre": {
     "msys2Package": "mingw-w64-ucrt-x86_64-djvulibre"
+  },
+  "prowlarr": {
+    "version": "3.1.0.5799",
+    "url": "https://github.com/Prowlarr/Prowlarr/releases/download/v3.1.0.5799/Prowlarr.master.3.1.0.5799.windows-core-x64.zip",
+    "sha256": "576ae07fbd8858e3b7504dc0dc083f192dbe1b8f4fb69a1d98ff90d9db712904"
+  },
+  "dotnet": {
+    "version": "10.0.16",
+    "runtime": {
+      "url": "https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.16/dotnet-runtime-10.0.16-win-x64.zip",
+      "sha512": "49d59abed15d08c1369a9b8b4441dc472ef95a915d38c0c1090d0b2d6b5fa9e430cf4e6a410629afeab54dac4b3b0d102ebcdc07ae3930f5954dcf8fe0c30858"
+    },
+    "aspnetcore": {
+      "url": "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/10.0.16/aspnetcore-runtime-10.0.16-win-x64.zip",
+      "sha512": "f269067d5c062825b6fde8a098fe04454827dc33f61a553214526b436199d717dd800e601e4c357deb49662614ce30a1cc7e809b6d12ee0e6c8bacf94beb6c8f"
+    }
+  },
+  "internetArchive": {
+    "commit": "27c03c1d14dca20a964bc8776ab27125ba3b0392",
+    "sha256": "069370dddb84cb104dd836c1597a285b1152f1c7c212a4c72a79c5aee1564a6b",
+    "licenseSha256": "c03cea027b4b40e4402fabd08557736727ec3d5bc54ad64ab6472de432198cad"
   }
 }

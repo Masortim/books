@@ -57,7 +57,7 @@ const summary = `${markdown}\n${runUrl ? `\n[Workflow run](${runUrl})\n` : ''}`;
 const logs = collectLogTails(path.join(work, 'logs'), 400);
 const failedStage = report?.stages?.find((stage) => !stage.ok)?.name;
 // On failure, lead with the log of the stage that failed.
-const logOrder = { unit: ['unit'], upstream: ['upstream'], toolchain: ['build'], app: ['app-build'], runtime: ['pgvector', 'postgres', 'poppler', 'ffmpeg', 'djvulibre', 'msvc'], verify: ['verify'], package: ['package'], smoke: ['smoke'] };
+const logOrder = { unit: ['unit'], upstream: ['upstream'], toolchain: ['build'], app: ['app-build'], runtime: ['prowlarr', 'pgvector', 'postgres', 'poppler', 'ffmpeg', 'djvulibre', 'msvc'], verify: ['verify'], package: ['package'], smoke: ['smoke'] };
 const preferred = logOrder[failedStage] ?? [];
 logs.sort((a, b) => {
   const rank = (entry) => {

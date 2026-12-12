@@ -1,5 +1,5 @@
 // Portable launcher for the Windows BookOrbit build (unofficial packaging).
-// Starts the bundled PostgreSQL, applies database migrations, runs the server and
+// Starts the bundled PostgreSQL and Prowlarr, applies migrations, runs the server and
 // shuts everything down again. Node built-ins only - no dependencies.
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -12,6 +12,8 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+
+import { prowlarrMode, startProwlarr, stopProwlarr } from './prowlarr.mjs';
 
 const IS_WIN = process.platform === 'win32';
 const EXE = IS_WIN ? '.exe' : '';
@@ -48,6 +50,7 @@ const FILE = {
   stopRequest: path.join(DIR.data, 'stop.request'),
   launcherLog: path.join(DIR.logs, 'launcher.log'),
   serverLog: path.join(DIR.logs, 'server.log'),
+  prowlarrLog: path.join(DIR.logs, 'prowlarr.log'),
   pgStartLog: path.join(DIR.logs, 'postgres-startup.log'),
   buildInfo: path.join(ROOT, 'build-info.json'),
   preload: path.join(DIR.runtime, 'launcher', 'server-preload.cjs'),
@@ -89,6 +92,9 @@ const MESSAGES = {
     stepDb: 'Запуск базы данных PostgreSQL…',
     stepInitDb: 'Первый запуск: создаю базу данных (это может занять минуту)…',
     stepMigrate: 'Проверка структуры базы данных…',
+    stepProwlarr: 'Запуск встроенного Prowlarr…',
+    prowlarrUrl: (p) => `  Prowlarr (только на этом компьютере): http://127.0.0.1:${p}`,
+    prowlarrFailed: (reason) => `Prowlarr не подключён: ${reason}. Подробности в data\\logs. BookOrbit продолжит работу.`,
     stepServer: 'Запуск сервера BookOrbit…',
     ok: 'готово',
     okPort: (p) => `готово (порт ${p})`,
@@ -205,6 +211,9 @@ const MESSAGES = {
     stepDb: 'Starting the PostgreSQL database...',
     stepInitDb: 'First run: creating the database (this can take a minute)...',
     stepMigrate: 'Checking the database schema...',
+    stepProwlarr: 'Starting bundled Prowlarr...',
+    prowlarrUrl: (p) => `  Prowlarr (this computer only): http://127.0.0.1:${p}`,
+    prowlarrFailed: (reason) => `Prowlarr not connected: ${reason}. See data\\logs. BookOrbit will continue.`,
     stepServer: 'Starting the BookOrbit server...',
     ok: 'done',
     okPort: (p) => `done (port ${p})`,
@@ -441,7 +450,7 @@ export function resolveProwlarrSeed({ prowlarrUrl, prowlarrApiKey, prowlarrAllow
   } catch {
     return { error: 'invalid-url' };
   }
-  if (!/^https?:$/i.test(baseUrl.protocol)) return { error: 'invalid-url' };
+  if (baseUrl.username || baseUrl.password || baseUrl.search || baseUrl.hash || !/^https?:$/i.test(baseUrl.protocol)) return { error: 'invalid-url' };
   const key = parseAesGcmKey(encryptionKey);
   if (!key) return { error: 'missing-encryption-key' };
   // A Prowlarr instance is almost always on the LAN; default to allowing private addresses so the
@@ -456,39 +465,37 @@ export function resolveProwlarrSeed({ prowlarrUrl, prowlarrApiKey, prowlarrAllow
   };
 }
 
-/** Seeds a Prowlarr indexer manager on first run when PROWLARR_URL/PROWLARR_API_KEY are set. */
-export async function seedProwlarrManager(config, pgPort) {
-  const plan = resolveProwlarrSeed({
-    prowlarrUrl: config.values.get('PROWLARR_URL'),
-    prowlarrApiKey: config.values.get('PROWLARR_API_KEY'),
-    prowlarrAllowPrivate: config.values.get('PROWLARR_ALLOW_PRIVATE'),
-    encryptionKey: config.values.get('BOOK_REQUEST_ENCRYPTION_KEY'),
-  });
-  if (!plan) return { seeded: false, reason: 'not-configured' };
-  if (plan.error) {
-    logLine(`prowlarr seed skipped: ${plan.error}`);
-    return { seeded: false, reason: plan.error };
+/** Hand the encrypted connection to BookOrbit only after migrations. Its portable
+ * provider creates the manager and calls BookOrbit's own sync, not just an INSERT. */
+async function configureProwlarr(config, env, state) {
+  const mode = prowlarrMode(config.values);
+  if (mode === 'off') return;
+  if (mode === 'incomplete') throw new Error('PROWLARR_URL + PROWLARR_API_KEY');
+  let connection;
+  if (mode === 'bundled') {
+    say(t('stepProwlarr'));
+    // PostgreSQL is already listening, but the BookOrbit server has yet to bind its port.
+    const port = await findFreePort(9696, '127.0.0.1', 20, config.port);
+    rotateLog(FILE.prowlarrLog, 5 * 1024 * 1024);
+    connection = await startProwlarr({
+      root: ROOT, port, logFile: FILE.prowlarrLog, log: logLine,
+      cancelled: () => state.stopRequested,
+      onSpawn(instance, child) {
+        state.prowlarr = instance;
+        state.prowlarrChild = child;
+        writeLock({ ...readLock(), prowlarr: instance });
+      },
+    });
+  } else {
+    connection = {
+      prowlarrUrl: config.values.get('PROWLARR_URL'),
+      prowlarrApiKey: config.values.get('PROWLARR_API_KEY'),
+      prowlarrAllowPrivate: config.values.get('PROWLARR_ALLOW_PRIVATE'),
+    };
   }
-  const sql = [
-    'INSERT INTO request_indexer_managers',
-    '  (name, type, enabled, base_url, credentials_enc, allow_private_address, sync_new_indexers, per_indexer_timeout_seconds, overall_search_budget_seconds, auto_expand_categories, inherit_seed_limits)',
-    "SELECT 'Prowlarr', 'prowlarr', true, :'url', :'cred', :'priv'::boolean, true, 20, 60, false, true",
-    "WHERE NOT EXISTS (SELECT 1 FROM request_indexer_managers WHERE lower(name) = 'prowlarr');",
-  ].join(' ');
-  const result = await runPg(
-    config,
-    'psql',
-    [
-      ...psqlArgs(pgPort, 'bookorbit'),
-      '-v', `url=${plan.baseUrl}`,
-      '-v', `cred=${plan.credentialsEnc}`,
-      '-v', `priv=${plan.allowPrivateAddress ? 'true' : 'false'}`,
-      '-c', sql,
-    ],
-    { timeoutMs: 30000 },
-  );
-  logLine(`prowlarr seed: exit=${result.code}${result.code === 0 ? ' (seeded)' : ` error=${result.output.trim().slice(0, 200)}`}`);
-  return { seeded: result.code === 0, reason: result.code === 0 ? 'ok' : 'psql-error' };
+  const seed = resolveProwlarrSeed({ ...connection, encryptionKey: config.values.get('BOOK_REQUEST_ENCRYPTION_KEY') });
+  if (!seed || seed.error) throw new Error(seed?.error ?? 'missing Prowlarr configuration');
+  env.PORTABLE_PROWLARR_SEED = JSON.stringify({ ...seed, bundled: mode === 'bundled' });
 }
 
 function isPidAlive(pid) {
@@ -533,16 +540,16 @@ function isPortFree(port, host = '127.0.0.1') {
     server.listen({ port, host, exclusive: true }, () => server.close(() => resolve(true)));
   });
 }
-async function findFreePort(preferred, host = '127.0.0.1', attempts = 20) {
+async function findFreePort(preferred, host = '127.0.0.1', attempts = 20, reserved = null) {
   for (let port = preferred; port < preferred + attempts; port++) {
-    if (await isPortFree(port, host)) return port;
+    if (port !== reserved && await isPortFree(port, host)) return port;
   }
   return new Promise((resolve, reject) => {
     const server = net.createServer();
     server.once('error', reject);
     server.listen({ port: 0, host }, () => {
       const { port } = server.address();
-      server.close(() => resolve(port));
+      server.close(() => resolve(port === reserved ? findFreePort(0, host, 0, reserved) : port));
     });
   });
 }
@@ -980,13 +987,10 @@ function configTemplate({ port, jwtSecret, setupToken, dbPassword, encryptionKey
     '# например LOG_LEVEL=debug или TZ=Europe/Moscow.',
     '# Any other BookOrbit environment variable can be added here.',
     '',
-    '# --- Prowlarr (опционально): нативная интеграция BookOrbit через протокол Torznab ---',
-    "# Заполните URL и API-ключ вашего Prowlarr, перезапустите BookOrbit — источник появится",
-    '# автоматически (Prowlarr синхронизирует свои трекеры сам). Если Prowlarr в локальной сети,',
-    '# оставьте PROWLARR_ALLOW_PRIVATE=1 (адрес вида http://192.168.x.x или http://prowlarr:9696).',
-    '# Prowlarr (optional): BookOrbit speaks the Torznab protocol natively; set the URL and API',
-    '# key, restart, and the source appears automatically. Set PROWLARR_ALLOW_PRIVATE=1 when',
-    '# Prowlarr runs on your LAN (http://192.168.x.x or http://prowlarr:9696).',
+    '# Prowlarr и .NET уже в архиве. Локальный сервер запускается автоматически.',
+    '# Чтобы использовать свой Prowlarr, задайте обе переменные URL и API_KEY.',
+    '# Bundled Prowlarr runs automatically. Both URL and API key select an external instance.',
+    '#PROWLARR_BUNDLED=0',
     '#PROWLARR_URL=http://prowlarr:9696',
     '#PROWLARR_API_KEY=your-prowlarr-api-key',
     '#PROWLARR_ALLOW_PRIVATE=1',
@@ -1218,9 +1222,10 @@ function buildServerEnv(config, pgPort) {
   const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
   env[pathKey] = [...tools.pathDirs, env[pathKey] ?? ''].filter(Boolean).join(path.delimiter);
 
+  // Keep the raw Prowlarr credential out of the migration and server environments.
   // Connection defaults of some other PostgreSQL installation must not reach the server.
   for (const key of Object.keys(env)) {
-    if (/^PG[A-Z]+$/.test(key)) delete env[key];
+    if (/^(PG[A-Z]+|PROWLARR_.*|PORTABLE_PROWLARR_SEED)$/i.test(key)) delete env[key];
   }
 
   const info = readJson(FILE.buildInfo) ?? {};
@@ -1570,6 +1575,7 @@ async function cleanUpAfterDeadLauncher(config, lock) {
   };
   if (!unchanged() || lockOwnerAlive(readLock())) return;
   if (lock?.serverPid && isPidAlive(lock.serverPid) && processImageName(lock.serverPid)?.startsWith('node')) killQuietly(lock.serverPid);
+  await stopProwlarr(ROOT, lock?.prowlarr, null, logLine);
   await stopPostgres(config);
   if (config.managedBrowseRoot) removeDriveLinks(config.browseRoot);
   if (unchanged()) removeLock();
@@ -1764,12 +1770,17 @@ async function startMain(options) {
     }
   }
 
-  const state = { stopping: false, server: null, serverExited: false, serverLog: null, pgStarted: false, exitCode: 0 };
+  const state = {
+    stopping: false, stopRequested: false, server: null, serverExited: false, serverLog: null,
+    pgStarted: false, prowlarr: null, prowlarrChild: null, exitCode: 0,
+  };
   let resolveStop;
   const stopSignal = new Promise((resolve) => {
     resolveStop = resolve;
   });
   const requestStop = (reason) => {
+    if (state.stopRequested) return;
+    state.stopRequested = true;
     logLine(`stop requested: ${reason}`);
     resolveStop(reason);
   };
@@ -1801,6 +1812,7 @@ async function startMain(options) {
       }
     }
     state.serverLog?.close();
+    await stopProwlarr(ROOT, state.prowlarr, state.prowlarrChild, logLine);
     if (state.pgStarted) await stopPostgres(config);
     if (config.managedBrowseRoot) removeDriveLinks(config.browseRoot);
     removeLock();
@@ -1840,11 +1852,16 @@ async function startMain(options) {
     await runMigrations(env);
     say(t('ok'));
 
-    // Prowlarr (optional): seed a Torznab indexer manager when configured. Never blocks startup.
     try {
-      await seedProwlarrManager(config, pgPort);
+      await configureProwlarr(config, env, state);
     } catch (error) {
-      logLine(`prowlarr seed failed: ${error?.message ?? error}`);
+      await stopProwlarr(ROOT, state.prowlarr, state.prowlarrChild, logLine);
+      state.prowlarr = state.prowlarrChild = null;
+      if (!state.stopRequested) sayErr(t('prowlarrFailed', error.message));
+    }
+    if (state.stopRequested) {
+      await shutdown();
+      return 0;
     }
 
     // --- server ---
@@ -1872,7 +1889,7 @@ async function startMain(options) {
       logLine(`server exited code=${code} signal=${signal}`);
       if (!state.stopping) requestStop('server-exit');
     });
-    writeLock({ pid: process.pid, state: 'starting', startedAt: new Date().toISOString(), root: ROOT, pgPort, serverPid: server.pid });
+    writeLock({ pid: process.pid, state: 'starting', startedAt: new Date().toISOString(), root: ROOT, pgPort, serverPid: server.pid, prowlarr: state.prowlarr });
 
     const baseUrl = localBaseUrl(config);
     const deadline = Date.now() + 180000;
@@ -1905,6 +1922,7 @@ async function startMain(options) {
       root: ROOT,
       pgPort,
       serverPid: server.pid,
+      prowlarr: state.prowlarr,
       port: config.port,
       url: config.appUrl,
       localUrl: baseUrl,
@@ -1913,6 +1931,7 @@ async function startMain(options) {
     say('');
     say(t('ready'));
     say(t('address', config.appUrl));
+    if (state.prowlarr) say(t('prowlarrUrl', state.prowlarr.port));
     logLine(`config: HOST=${config.host} PORT=${config.port} file=${FILE.config}`);
     if (isRemoteBindHost(config.host)) await reportRemoteAccess(config);
     if (needsSetup) {
@@ -1946,6 +1965,7 @@ async function startMain(options) {
     try {
       state.stopping = true;
       if (state.server && !state.serverExited) state.server.kill();
+      await stopProwlarr(ROOT, state.prowlarr, state.prowlarrChild, logLine);
       if (state.pgStarted || clusterExists()) await stopPostgres(config);
     } finally {
       if (config.managedBrowseRoot) removeDriveLinks(config.browseRoot);
@@ -1996,6 +2016,7 @@ async function statusMain() {
     const health = await httpGetJson(`${lock.localUrl ?? localBaseUrl(config)}/api/v1/health`, 3000);
     if (health.status === 200) {
       say(t('statusRunning', lock.url ?? config.appUrl));
+      if (lock.prowlarr && isPidAlive(lock.prowlarr.pid)) say(t('prowlarrUrl', lock.prowlarr.port));
       return 0;
     }
   }
@@ -2376,7 +2397,8 @@ export function applyPortableUpdate({ targetRoot, stagedDir, allowUnmodified = f
 
   const requiredFiles = ['app/dist/main.js', 'app/dist/scripts/migrate.js', 'app/public/index.html'];
   if (fs.existsSync(path.join(root, 'runtime', 'node', 'node.exe'))) {
-    requiredFiles.push('runtime/node/node.exe', 'runtime/pgsql/bin/postgres.exe');
+    requiredFiles.push('runtime/node/node.exe', 'runtime/pgsql/bin/postgres.exe', 'runtime/launcher/prowlarr.mjs',
+      'runtime/prowlarr/bin/Prowlarr.Console.exe', 'runtime/dotnet/dotnet.exe');
   }
   for (const rel of requiredFiles) {
     if (!fs.existsSync(path.join(bundleRoot, ...rel.split('/')))) {

@@ -1,9 +1,10 @@
 // Assembles the Windows runtime that BookOrbit needs next to it: Node.js, PostgreSQL with
-// pgvector, FFmpeg, Poppler and DjVuLibre. Runs on Windows only.
+// pgvector, Prowlarr with .NET, FFmpeg, Poppler and DjVuLibre. Runs on Windows only.
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { isVcRuntimeDll, isWindowsDll, readPeImports } from './pe.mjs';
+import { addProwlarr } from './prowlarr.mjs';
 import { copyDir, directoryStats, download, extractZip, findFile, formatBytes, log, mkdirp, rmrf, sh, walk, warn } from './util.mjs';
 
 const isPeName = (name) => /\.(exe|dll|node|pyd)$/i.test(name);
@@ -470,6 +471,11 @@ export async function buildRuntime(ctx, toolchain) {
   components.push(await addNode(ctx, toolchain, out, licensesDir));
   const postgres = await addPostgres(ctx, msvc, vcRedistDir, out, licensesDir);
   components.push(...postgres.components);
+  components.push(...await addProwlarr(ctx, out, licensesDir));
+  const netVersion = ctx.sources.dotnet.version;
+  for (const dir of ['prowlarr/bin', 'dotnet', `dotnet/host/fxr/${netVersion}`, `dotnet/shared/Microsoft.NETCore.App/${netVersion}`, `dotnet/shared/Microsoft.AspNetCore.App/${netVersion}`]) {
+    ensureVcRuntime(path.join(out, dir), [], vcRedistDir);
+  }
   components.push(await addFfmpeg(ctx, out, licensesDir));
   components.push(await addPoppler(ctx, vcRedistDir, out, licensesDir));
   try {

@@ -1,16 +1,19 @@
 #!/usr/bin/env node
-// Updates packaging/sources.json to the latest (or requested) upstream BookOrbit release and
+// Pins stable Prowlarr, its latest compatible .NET runtimes and the requested BookOrbit release;
 // verifies immediately that every portable modification in packaging/mods/ applies without
 // collisions.
 //
 //   node packaging/update-upstream.mjs                 update to latest upstream release
 //   node packaging/update-upstream.mjs --tag v3.8.0    update to a specific tag
 //   node packaging/update-upstream.mjs --check         only report whether a newer release exists
+//   node packaging/update-upstream.mjs --prowlarr-only  refresh Prowlarr and .NET before a release
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
+import { latestProwlarrPins } from './lib/prowlarr-sources.mjs';
 import { log, mkdirp, readJson, rmrf, sh, warn, writeJson } from './lib/util.mjs';
 import { applyPortableMods, verifyPortableMods } from './mods/index.mjs';
 
@@ -19,15 +22,16 @@ const REPO = path.resolve(PACKAGING, '..');
 const SOURCES_FILE = path.join(PACKAGING, 'sources.json');
 
 function parseArgs(argv) {
-  const opts = { tag: null, check: false, force: false, work: null };
+  const opts = { tag: null, check: false, prowlarrOnly: false, force: false, work: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--tag') opts.tag = argv[++i];
+    else if (arg === '--prowlarr-only') opts.prowlarrOnly = true;
     else if (arg === '--check') opts.check = true;
     else if (arg === '--force') opts.force = true;
     else if (arg === '--work') opts.work = argv[++i];
     else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node packaging/update-upstream.mjs [--tag vX.Y.Z] [--check] [--force]');
+      console.log('Usage: node packaging/update-upstream.mjs [--tag vX.Y.Z | --prowlarr-only] [--check] [--force]');
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
@@ -160,29 +164,38 @@ async function syncNodeIfChanged(sources, checkoutDir) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const sources = readJson(SOURCES_FILE);
-  const repoSlug = repoSlugFromGitUrl(sources.upstream.repo);
-  const targetTag = opts.tag || (await resolveLatestReleaseTag(repoSlug, sources.upstream.repo));
-  const targetCommit = await resolveTagCommit(sources.upstream.repo, targetTag);
-
-  const currentTag = sources.upstream.tag;
-  const currentCommit = sources.upstream.commit;
-  const updateAvailable = targetTag !== currentTag || targetCommit !== currentCommit;
+  const { tag: currentTag, commit: currentCommit, repo } = sources.upstream;
+  const targetTag = opts.prowlarrOnly ? currentTag : opts.tag || await resolveLatestReleaseTag(repoSlugFromGitUrl(repo), repo);
+  const targetCommit = opts.prowlarrOnly ? currentCommit : await resolveTagCommit(repo, targetTag);
+  const bookOrbitChanged = targetTag !== currentTag || targetCommit !== currentCommit;
+  const pins = await latestProwlarrPins(fetchText);
+  const runtimeChanged = !isDeepStrictEqual(pins, { prowlarr: sources.prowlarr, dotnet: sources.dotnet });
+  for (const [name, pin] of Object.entries(pins)) {
+    if (sources[name]?.version === pin.version && !isDeepStrictEqual(sources[name], pin)) {
+      throw new Error(`The published ${name} ${pin.version} inputs changed without a version bump. Review the pins before rebuilding.`);
+    }
+  }
+  const updateAvailable = bookOrbitChanged || runtimeChanged;
+  const versions = { prowlarr: pins.prowlarr.version, dotnet: pins.dotnet.version };
 
   writeGithubOutputs({
     update_available: updateAvailable ? 'true' : 'false',
     previous_tag: currentTag,
     latest_tag: targetTag,
     latest_commit: targetCommit,
+    ...versions,
   });
 
   if (opts.check) {
-    console.log(JSON.stringify({ updateAvailable, currentTag, currentCommit, latestTag: targetTag, latestCommit: targetCommit }, null, 2));
+    console.log(JSON.stringify({ updateAvailable, currentTag, currentCommit, latestTag: targetTag, latestCommit: targetCommit, ...versions }, null, 2));
     return;
   }
 
-  if (!updateAvailable && !opts.force) {
-    log(`upstream is already at the requested release: ${currentTag} @ ${currentCommit}`);
-    writeGithubOutputs({ updated: 'false' });
+  log(`Prowlarr ${versions.prowlarr}, .NET + ASP.NET Core ${versions.dotnet} (${runtimeChanged ? 'new pins' : 'already pinned'})`);
+  Object.assign(sources, pins);
+  if (opts.prowlarrOnly || (!bookOrbitChanged && !opts.force)) {
+    if (runtimeChanged) writeJson(SOURCES_FILE, sources);
+    writeGithubOutputs({ updated: runtimeChanged });
     return;
   }
 

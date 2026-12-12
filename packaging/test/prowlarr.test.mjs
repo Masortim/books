@@ -70,3 +70,10 @@ test('resolveProwlarrSeed rejects unusable inputs instead of throwing', () => {
   assert.equal(resolveProwlarrSeed({ prowlarrUrl: 'ftp://x', prowlarrApiKey: 'k', encryptionKey: KEY_HEX }).error, 'invalid-url');
   assert.equal(resolveProwlarrSeed({ prowlarrUrl: 'http://x', prowlarrApiKey: 'k' }).error, 'missing-encryption-key');
 });
+
+test('resolveProwlarrSeed rejects embedded secrets and query parameters in a manager URL', () => {
+  for (const prowlarrUrl of ['http://user:secret@localhost:9696', 'https://instance/path?apikey=secret', 'https://instance/#secret']) {
+    const seed = resolveProwlarrSeed({ prowlarrUrl, prowlarrApiKey: 'key', encryptionKey: KEY_HEX });
+    assert.deepEqual(seed, { error: 'invalid-url' });
+  }
+});
