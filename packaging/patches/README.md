@@ -10,6 +10,7 @@
    - `server/src/modules/path/portable-windows-drives.ts` (+ `portable-windows-drives.test.ts`) — проверка связей дисков Windows (`data\drives`), листинг/поиск/создание папок через связи верхнего уровня, сохранение канонических реальных путей (`fs.realpath`) и проверка пересечений Windows-путей;
    - `client/src/features/library/portable-windows-paths.ts` (+ `portable-windows-paths.spec.ts`) — правила разбора и сравнения путей с буквами дисков Windows (`C:/`, `E:\Книги`) для веб-интерфейса;
    - `server/src/modules/book-request/indexers/portable-prowlarr.service.ts` — подключение менеджера Prowlarr и синхронизация его источников через штатные сервисы BookOrbit;
+   - `server/src/modules/book-request/indexers/portable-book-sources.service.ts` и `portable-book-title.ts` (+ тесты) — однократная настройка плагинов без обязательного входа и поиск по сокращённому названию электронной книги в пределах исходного тайм-аута;
    - `server/src/modules/app-info/portable-release-version.ts` и `client/src/components/sidebar/portable-version-ui.ts` — проверка новых выпусков именно портативной сборки (со всеми доработками).
 2. **Точечные привязки по сигнатурам функций/методов (`packaging/mods/helpers.mjs`)**, не зависящие от номеров строк и чужих импортов в начале файла, с обязательной проверкой контрактов (`verify`) после применения.
 3. **Поддержка дополнительных `.patch`-файлов**: если в `packaging/patches/` и `sources.json` добавлен обычный `.patch`, `packaging/lib/app.mjs` применяет его с автоматическим откатом на `git apply --3way` и `-C1`.

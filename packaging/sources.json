@@ -23,6 +23,43 @@
         "file": "indexers/project-gutenberg/index.mjs",
         "sha256": "f263ec439384e57024b7ec1c957400b9f0958820c174884de402a23fb1234adb"
       }
+    ],
+    "additional": [
+      {
+        "repo": "https://github.com/TheCoolHippo/bookorbit-annas-archive.git",
+        "commit": "255973423361698e1f86232990b3f72a51498e5c",
+        "license": "MIT",
+        "licenseSha256": "8c42305e396df43b8db3391e7745663cfc73332d69c83e17c952dd5ae56d91ae",
+        "noticesSha256": "a661f59ee6d1fbea728e9f415571bad98a79dd0ad799b82fe932cd55999298d2",
+        "plugins": [
+          {
+            "type": "annas-archive",
+            "version": "1.1.1",
+            "file": "indexers/annas-archive/index.mjs",
+            "sha256": "a25109fd75f472a5f1e348641333ee1e9fa609c98c28ee254239c0bfdfec17c9"
+          }
+        ]
+      },
+      {
+        "repo": "https://github.com/orbit-plugins/bookorbit-plugins-extra.git",
+        "commit": "cd36dff78b6ea96dd6817fb699fd20561d658330",
+        "license": "MIT",
+        "licenseSha256": "cffc8b9ae8014d2d454731a8e2f4078b193767849fc917af3050b85c3922f92f",
+        "plugins": [
+          {
+            "type": "zlibrary",
+            "version": "1.0.3",
+            "file": "indexers/zlibrary/index.mjs",
+            "sha256": "ea7b695308973cd4ef0165523ece56b29d2473c5752abc1c46422a96e9538ff1"
+          },
+          {
+            "type": "libgen",
+            "version": "2.3.0",
+            "file": "indexers/libgen/index.mjs",
+            "sha256": "bc31b64c93e9e8af81fd26020367ebeecf432e0590f670f53dad1c3e36087424"
+          }
+        ]
+      }
     ]
   },
   "//mods": "Portable modifications live in packaging/mods/ as symbol-anchored modules so upstream updates do not collide on line numbers; build.mjs exports the exact git diff to app/patches/bookorbit-portable.patch inside every archive.",
@@ -77,9 +114,42 @@
       "sha512": "f269067d5c062825b6fde8a098fe04454827dc33f61a553214526b436199d717dd800e601e4c357deb49662614ce30a1cc7e809b6d12ee0e6c8bacf94beb6c8f"
     }
   },
-  "internetArchive": {
-    "commit": "27c03c1d14dca20a964bc8776ab27125ba3b0392",
-    "sha256": "069370dddb84cb104dd836c1597a285b1152f1c7c212a4c72a79c5aee1564a6b",
-    "licenseSha256": "c03cea027b4b40e4402fabd08557736727ec3d5bc54ad64ab6472de432198cad"
+  "jackett": {
+    "commit": "1a479c021203593004a90971dd6062f315d70495",
+    "licenseSha256": "c03cea027b4b40e4402fabd08557736727ec3d5bc54ad64ab6472de432198cad",
+    "sha256": "424031d11159437cc7a9ab9e78ae7d78e4ddc374f4900b9c3715898f42d64fbc",
+    "definitions": {
+      "internetarchive": "069370dddb84cb104dd836c1597a285b1152f1c7c212a4c72a79c5aee1564a6b",
+      "noname-club": "3220393464e1346683934d4c8f58d559f5a06440225bb3fab555e67b797a4d1a",
+      "bigfangroup": "b5f6b1e43736f22d098ecc3c0c686a99af393908e3b140b8c4c3ff48feae9c0a",
+      "megapeer": "88fcd486dd42ea2884334aa2dfd67d6c5bc661888a00947ab5b39ff6e5ca1735",
+      "torrentby": "6f50a1debf750add40e63dd7e87094a0654755cea86e18f311902f45d2c7b7d4",
+      "ebookbay": "84b12e1b088c40ea72513ade617defe97d0e4f40fd9b26ef8d1834906f266acb",
+      "1337x": "cb88a92d989d65c55979c97c03fcf4cf3b0711fcccd3922e29c45334bfcee28c",
+      "52bt": "601fe275ff2ea18bc44fd6672e62185323c247846b43220e5db968bf3a937415",
+      "anibt": "cf895989215da0655b560b40c48ea9a8b101b40c16b36ebf73a37a70f48c00bf",
+      "bangumi-moe": "f30a3c2e9043d98fca156061b02039f9cb3cec0b75d34d4a6b4da45513760e93",
+      "btdirectory": "5a36de989c8fe13a1e16303c45745862c2b39a2b45136972ab29a7348b0c8d09",
+      "damagnet": "6e4f2a4255d84ad786fbe22367b8b1f4fc196e896e2b0b809e6e601e5a27cf97",
+      "dmhy": "7b8236111c9dfbaab548e3d362c3cc2c154dc9997f7343fc2e44d349a8dead9f",
+      "extratorrent-st": "30243c3c83bfcd7477c5803fb592469b53f3c6f194ca6136c19bb9de6d500cd8",
+      "filemood": "2c1c8e805c1c4ea0a71de15621d921c576a30931c686e4a0ab103bc65d21332d",
+      "kickasstorrents-to": "8c5d90757dec5574b0d07a30f3ba911f4ba7a5e427dc01c86363b19c5ed031ef",
+      "kickasstorrents-ws": "3e3c8dc70ac4bfff3f2740d8338c907910aa42bbd2962f97949625079e53a2d1",
+      "limetorrents": "6a315c4e13fe39438fb0dcaa18218dd573f09bdefbe8d42905bc334ede51dd88",
+      "magnetcat": "822c8af0b00a78af828a2bc83189ce913143015040351f89eb4c63fbdeee4465",
+      "magnetdownload": "b3317407a6c6cedaa8d3656df4ef5671fb267948d4111f04e9aea42809be009f",
+      "nyaasi": "6783c5025746c1ecc2043ec5702afdd02f133b59d60665da76b39617043fd549",
+      "thepiratebay": "9420ad60ebe408a86fe8ce142284db8da67cf26fb80bee97d16133aa40db1e88",
+      "tokyotosho": "4a33ed637454594a00ba78a645dace8ce71e53383689a320da9ce2ec8d839e2b",
+      "torrent9": "afbe343afa9276c0c22d320390ae4317617632d9c66b21a1c0ad0e52fe970d40",
+      "torrentdownload": "c48371c80cc22bfeeef58b7c6380727ee8a049aaaef9ed59d9da2b2f43a4b0b7",
+      "torrentdownloads": "3e1a19724941ef571e3b9e54b345447087e88729145a229289c4691b5a6d03a6",
+      "torrentproject2": "e9fce51bbfd77bece7086a2a15f10cb93237e565c8b7e53c9993c5d4202362f0",
+      "torrentsome": "76fda4e57300a7ddf6fdf3ac46086b0f4d765789e66160823699b7da15d128a7",
+      "torrenttip": "a824b2a5adf21b10a2345146dedd29350afc25b769e9de7158658bb364b69ff4",
+      "world-torrent": "181926822958164df4151ed7b020fd02704af465b474b3de35c4c1f0543c0e1b",
+      "zamundalife": "0d12a2432f666baaabab24f548eb2ba3db4181a36f4473a516da31866972feb2"
+    }
   }
 }

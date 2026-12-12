@@ -378,6 +378,26 @@ function createFakeBundle(dir, { version, revision, mods = [{ id: 'windows-drive
   );
 }
 
+test('self-update: each temporary updater can load the launcher with only the modules copied by its CMD script', (t) => {
+  const launcher = new URL('../launcher/', import.meta.url);
+  for (const [script, expected] of [['Start-BookOrbit.cmd', 2], ['Update-BookOrbit.cmd', 1]]) {
+    const text = fs.readFileSync(new URL(script, launcher), 'utf8');
+    const blocks = text.split(/^set "UPD_DIR=/mi).slice(1);
+    assert.equal(blocks.length, expected, script);
+    for (const block of blocks) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-updater-'));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const beforeRun = block.split('"%UPD_DIR%\\node.exe" "%UPD_DIR%\\launcher.mjs"')[0];
+      for (const [, source, target] of beforeRun.matchAll(/^copy \/y "%~dp0runtime\\launcher\\([\w.-]+)" "%UPD_DIR%\\([\w.-]+)"/gim)) {
+        fs.copyFileSync(new URL(source, launcher), path.join(dir, target));
+      }
+      const result = spawnSync(process.execPath, ['launcher.mjs', '--root', dir, '--version'], { cwd: dir, encoding: 'utf8', timeout: 10000 });
+      assert.equal(result.status, 0, `${script}: ${result.stderr}`);
+      assert.match(result.stdout, /BookOrbit/);
+    }
+  }
+});
+
 test('self-update: swaps program files atomically while preserving data, books, and custom mods', () => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-update-test-'));
   try {

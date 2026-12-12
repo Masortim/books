@@ -266,7 +266,7 @@ function appendModifiedVersionNotice(file, { upstream, patches }) {
     'reached through per-drive links (junctions) placed in the library browse root; a library folder',
     'is stored by its real path, so the portable folder can be moved between drives; the web client',
     'handles Windows drive paths. Includes portable release checks, Windows plugin loading and',
-    'automatic manager setup and synchronization with Prowlarr.',
+    'automatic Prowlarr sync, direct book source setup and a long-title search fallback.',
     '',
     'Complete corresponding source for this exact modified version: the upstream checkout of',
     `${upstream.tag} @ ${upstream.commit} plus ${patchList || 'the patch files in app/patches/'}`,
@@ -312,6 +312,9 @@ export async function buildApp(ctx, upstream, toolchain) {
   await pnpm(['install', '--frozen-lockfile', '--filter', 'server...', '--filter', 'client...', '--store-dir', ctx.paths.pnpmStore]);
   const buildEnv = { ...env, NODE_OPTIONS: '--max-old-space-size=4096' };
   await pnpm(['--config.verify-deps-before-run=false', '--filter', 'server', 'run', 'build'], { env: buildEnv });
+  // Exercise the portable hooks against this upstream's actual NestJS services without hitting trackers.
+  await pnpm(['--config.verify-deps-before-run=false', '--filter', 'server', 'exec', 'vitest', 'run',
+    'src/modules/book-request/indexers/portable-', '--no-passWithNoTests'], { env: buildEnv });
   await pnpm(['--config.verify-deps-before-run=false', '--filter', 'client', 'run', 'build-only'], { env: buildEnv });
 
   // A hoisted (flat) node_modules has no symlinks or junctions, so the folder survives being zipped and moved.

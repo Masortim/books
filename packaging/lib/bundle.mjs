@@ -5,11 +5,13 @@ import path from 'node:path';
 import { resolvePackagingRepoUrl } from './app.mjs';
 import { renderNotices, renderReadme } from './docs.mjs';
 import { isVcRuntimeDll, isWindowsDll, readPeImports } from './pe.mjs';
-import { IS_WIN, copyDir, directoryStats, formatBytes, hashFile, log, mkdirp, rmrf, sh, walk, warn, writeJson, writeWindowsText } from './util.mjs';
+import { bookCatalog } from './prowlarr.mjs';
+import { IS_WIN, copyDir, directoryStats, formatBytes, hashFile, log, mkdirp, readJson, rmrf, sh, walk, warn, writeJson, writeWindowsText } from './util.mjs';
 
 export const BUNDLE_FOLDER = 'BookOrbit-Portable';
 /** Windows Explorer refuses to extract paths longer than 260 characters; leave room for the user's folder. */
 const MAX_RELATIVE_PATH = 170;
+const LAUNCHER_FILES = ['launcher.mjs', 'prowlarr.mjs', 'book-indexers.mjs', 'server-preload.cjs'];
 
 export async function assembleBundle(ctx, state) {
   const { upstream, app, runtime } = state;
@@ -36,10 +38,12 @@ export async function assembleBundle(ctx, state) {
   const pluginLicense = path.join(ctx.paths.app, 'portable-plugins', 'LICENSE');
   const bundleLicenses = mkdirp(path.join(dir, 'licenses'));
   fs.copyFileSync(pluginLicense, path.join(bundleLicenses, 'bookorbit-open-plugins-MIT.txt'));
+  const additionalLicenses = path.join(ctx.paths.app, 'portable-plugins', 'licenses');
+  if (fs.existsSync(additionalLicenses)) copyDir(additionalLicenses, bundleLicenses);
 
   const launcherSource = path.join(ctx.packaging, 'launcher');
   const launcherTarget = mkdirp(path.join(dir, 'runtime', 'launcher'));
-  for (const name of ['launcher.mjs', 'prowlarr.mjs', 'server-preload.cjs']) fs.copyFileSync(path.join(launcherSource, name), path.join(launcherTarget, name));
+  for (const name of LAUNCHER_FILES) fs.copyFileSync(path.join(launcherSource, name), path.join(launcherTarget, name));
   for (const name of ['Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'Update-BookOrbit.cmd']) {
     // Batch files need CRLF line endings whatever the checkout produced.
     const text = fs.readFileSync(path.join(launcherSource, name), 'utf8').replace(/\r?\n/g, '\r\n');
@@ -52,7 +56,7 @@ export async function assembleBundle(ctx, state) {
   const revision = state.revision ?? 'dev';
   const info = {
     name: 'BookOrbit portable build for Windows (unofficial)',
-    notice: 'Unofficial packaging of a modified BookOrbit build (patched: multi-drive libraries, portable self-update, plugin paths and Prowlarr sync). Not an official BookOrbit release.',
+    notice: 'Unofficial packaging of a modified BookOrbit build (patched: multi-drive libraries, portable self-update, plugin paths, direct sources, release search and Prowlarr sync). Not an official BookOrbit release.',
     appVersion: upstream.version,
     packagingRepository: resolvePackagingRepoUrl(),
     upstream: { repository: upstream.repo.replace(/\.git$/, ''), tag: upstream.tag, commit: upstream.commit },
@@ -121,8 +125,8 @@ export async function verifyBundle(ctx, bundle) {
   if (longest.length > MAX_RELATIVE_PATH) problems.push(`path too long for Windows Explorer (${longest.length} > ${MAX_RELATIVE_PATH}): ${longest}`);
 
   // 2. Required files.
-  const required = ['app/dist/main.js', 'app/dist/scripts/migrate.js', 'app/public/index.html', 'app/migrations', 'app/locales', 'runtime/launcher/launcher.mjs',
-    'runtime/launcher/server-preload.cjs', 'Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'Update-BookOrbit.cmd', 'README.txt', 'LICENSE', 'NOTICE', 'ADDITIONAL_TERMS.md', 'THIRD-PARTY-NOTICES.txt', 'build-info.json'];
+  const required = ['app/dist/main.js', 'app/dist/scripts/migrate.js', 'app/public/index.html', 'app/migrations', 'app/locales',
+    ...LAUNCHER_FILES.map((name) => `runtime/launcher/${name}`), 'Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'Update-BookOrbit.cmd', 'README.txt', 'LICENSE', 'NOTICE', 'ADDITIONAL_TERMS.md', 'THIRD-PARTY-NOTICES.txt', 'build-info.json'];
   for (const entry of bundle.info.patches ?? []) {
     const rel = `app/patches/${path.basename(entry.file)}`;
     required.push(rel);
@@ -142,6 +146,7 @@ export async function verifyBundle(ctx, bundle) {
       const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
       const expectedPlugins = openPlugins.plugins.map(({ type, label, version, file, sha256 }) => ({ type, label, version, file, sha256 }));
       if (manifest.schemaVersion !== 1 || manifest.commit !== openPlugins.commit || manifest.apiVersion !== openPlugins.apiVersion ||
+          JSON.stringify(manifest.publishers) !== JSON.stringify(openPlugins.publishers) ||
           JSON.stringify(manifest.plugins) !== JSON.stringify(expectedPlugins)) {
         problems.push('app/portable-plugins/manifest.json does not match build-info.json');
       }
@@ -156,6 +161,19 @@ export async function verifyBundle(ctx, bundle) {
         if (fs.existsSync(license)) {
           const actual = await hashFile(license);
           if (actual !== openPlugins.licenseSha256) problems.push(`checksum mismatch for ${rel}: expected ${openPlugins.licenseSha256}, got ${actual}`);
+        }
+      }
+    }
+    for (const { files } of openPlugins.publishers ?? []) {
+      for (const { file, sha256 } of files) {
+        if (!/^[\w.-]+-(MIT\.txt|NOTICES\.md)$/.test(file) || !/^[a-f0-9]{64}$/.test(sha256)) {
+          problems.push('invalid plugin licence metadata');
+          continue;
+        }
+        for (const rel of [`app/portable-plugins/licenses/${file}`, `licenses/${file}`]) {
+          required.push(rel);
+          const full = path.join(dir, rel);
+          if (fs.existsSync(full) && await hashFile(full) !== sha256) problems.push(`checksum mismatch for ${rel}`);
         }
       }
     }
@@ -175,24 +193,29 @@ export async function verifyBundle(ctx, bundle) {
     }
   }
   if (bundle.hasRuntime) {
-    const { prowlarr, dotnet, internetArchive } = ctx.sources;
+    const { prowlarr, dotnet, jackett } = ctx.sources;
     const component = (name) => bundle.info.components?.find((item) => item.name === name);
     if (component('Prowlarr')?.version !== prowlarr.version || component('Prowlarr')?.sha256 !== prowlarr.sha256 ||
         component('.NET Runtime')?.version !== dotnet.version || component('.NET Runtime')?.sha512 !== dotnet.runtime.sha512 ||
         component('ASP.NET Core Runtime')?.version !== dotnet.version || component('ASP.NET Core Runtime')?.sha512 !== dotnet.aspnetcore.sha512) {
       problems.push('Prowlarr or .NET runtime metadata differs from sources.json');
     }
-    required.push('runtime/launcher/prowlarr.mjs', 'runtime/prowlarr/package_info', 'runtime/prowlarr/internetarchive.yml',
+    required.push('runtime/prowlarr/package_info', 'runtime/prowlarr/book-indexers.json',
       'runtime/prowlarr/bin/Prowlarr.Console.exe', 'runtime/prowlarr/bin/Prowlarr.Console.dll', 'runtime/prowlarr/bin/Prowlarr.Console.deps.json',
       'runtime/prowlarr/bin/Prowlarr.Console.runtimeconfig.json', 'runtime/prowlarr/bin/Prowlarr.Windows.dll', 'runtime/prowlarr/bin/UI/index.html',
       'runtime/dotnet/dotnet.exe', `runtime/dotnet/host/fxr/${dotnet.version}/hostfxr.dll`,
       `runtime/dotnet/shared/Microsoft.NETCore.App/${dotnet.version}/coreclr.dll`,
       `runtime/dotnet/shared/Microsoft.AspNetCore.App/${dotnet.version}/Microsoft.AspNetCore.dll`,
       'licenses/prowlarr/LICENSE', 'licenses/dotnet/runtime/LICENSE.txt', 'licenses/dotnet/runtime/ThirdPartyNotices.txt', 'licenses/jackett/LICENSE');
-    for (const [rel, expected] of [['runtime/prowlarr/internetarchive.yml', internetArchive.sha256], ['licenses/jackett/LICENSE', internetArchive.licenseSha256]]) {
-      const file = path.join(dir, rel);
-      if (fs.existsSync(file) && await hashFile(file) !== expected) problems.push(`checksum mismatch for ${rel}`);
+    const catalog = path.join(dir, 'runtime/prowlarr/book-indexers.json');
+    try {
+      const expected = bookCatalog(path.dirname(catalog), jackett.definitions);
+      if (JSON.stringify(readJson(catalog)) !== JSON.stringify(expected)) problems.push('bundled book indexers differ from sources.json');
+    } catch (error) {
+      problems.push(`cannot verify book indexers: ${error.message}`);
     }
+    const license = path.join(dir, 'licenses/jackett/LICENSE');
+    if (fs.existsSync(license) && await hashFile(license) !== jackett.licenseSha256) problems.push('checksum mismatch for licenses/jackett/LICENSE');
     required.push('runtime/node/node.exe', 'runtime/tools/ffmpeg/bin/ffmpeg.exe', 'runtime/tools/ffmpeg/bin/ffprobe.exe', 'runtime/tools/poppler/bin/pdftoppm.exe',
       'runtime/tools/poppler/bin/pdfinfo.exe', 'runtime/pgsql/lib/vector.dll', 'runtime/pgsql/share/extension/vector.control',
       'runtime/pgsql/share/timezone', 'runtime/pgsql/share/tsearch_data/unaccent.rules');

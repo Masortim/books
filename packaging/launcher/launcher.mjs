@@ -13,6 +13,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
+import { bookIndexerMode } from './book-indexers.mjs';
 import { prowlarrMode, startProwlarr, stopProwlarr } from './prowlarr.mjs';
 
 const IS_WIN = process.platform === 'win32';
@@ -479,6 +480,7 @@ async function configureProwlarr(config, env, state) {
     rotateLog(FILE.prowlarrLog, 5 * 1024 * 1024);
     connection = await startProwlarr({
       root: ROOT, port, logFile: FILE.prowlarrLog, log: logLine,
+      bookIndexers: env.PORTABLE_BOOK_INDEXERS,
       cancelled: () => state.stopRequested,
       recorded: readLock()?.prowlarr,
       onSpawn(instance, child) {
@@ -991,6 +993,9 @@ function configTemplate({ port, jwtSecret, setupToken, dbPassword, encryptionKey
     '# Prowlarr и .NET уже в архиве. Локальный сервер запускается автоматически.',
     '# Чтобы использовать свой Prowlarr, задайте обе переменные URL и API_KEY.',
     '# Bundled Prowlarr runs automatically. Both URL and API key select an external instance.',
+    '# Добавлять источники книг: all — все из комплекта, core — основные, 0 — не добавлять.',
+    '# Affects new defaults only, not sources already configured in BookOrbit or Prowlarr.',
+    '#PORTABLE_BOOK_INDEXERS=all',
     '#PROWLARR_BUNDLED=0',
     '#PROWLARR_URL=http://prowlarr:9696',
     '#PROWLARR_API_KEY=your-prowlarr-api-key',
@@ -1852,6 +1857,7 @@ async function startMain(options) {
     sayPart(`${t('stepMigrate')} `);
     await runMigrations(env);
     say(t('ok'));
+    env.PORTABLE_BOOK_INDEXERS = bookIndexerMode(config.values.get('PORTABLE_BOOK_INDEXERS'));
 
     try {
       await configureProwlarr(config, env, state);
@@ -2398,8 +2404,8 @@ export function applyPortableUpdate({ targetRoot, stagedDir, allowUnmodified = f
 
   const requiredFiles = ['app/dist/main.js', 'app/dist/scripts/migrate.js', 'app/public/index.html'];
   if (fs.existsSync(path.join(root, 'runtime', 'node', 'node.exe'))) {
-    requiredFiles.push('runtime/node/node.exe', 'runtime/pgsql/bin/postgres.exe', 'runtime/launcher/prowlarr.mjs',
-      'runtime/prowlarr/bin/Prowlarr.Console.exe', 'runtime/dotnet/dotnet.exe');
+    requiredFiles.push('runtime/node/node.exe', 'runtime/pgsql/bin/postgres.exe', 'runtime/launcher/prowlarr.mjs', 'runtime/launcher/book-indexers.mjs',
+      'runtime/prowlarr/book-indexers.json', 'runtime/prowlarr/bin/Prowlarr.Console.exe', 'runtime/dotnet/dotnet.exe');
   }
   for (const rel of requiredFiles) {
     if (!fs.existsSync(path.join(bundleRoot, ...rel.split('/')))) {
