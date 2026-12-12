@@ -41,12 +41,22 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     env:
-      BO_BUILD_NUMBER: ${{ github.run_number }}
+      # Both workflows can release the same BookOrbit version (a Prowlarr/.NET patch).
+      # Independent run_number counters could make the new release look older.
+      BO_BUILD_NUMBER: ${{ github.run_id }}
       BO_UPSTREAM_REF: ${{ inputs.upstream_ref }}
       NODE_USE_SYSTEM_CA: '1'
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Verify PRs against their checked-in pins. On release builds also cover an
+      # upstream release between the last scheduled sync and this build.
+      - name: Refresh stable Prowlarr and matching .NET runtime pins
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node packaging/update-upstream.mjs --prowlarr-only
 
       - name: Restore cached downloads and build results
         id: cache
@@ -58,7 +68,7 @@ jobs:
             .work/runtime
             .work/state.json
           # The same inputs build.mjs fingerprints: a change in any of them rebuilds app and runtime.
-          key: portable-v1-${{ hashFiles('packaging/sources.json', 'packaging/mods/**', 'packaging/patches/**', 'packaging/build.mjs', 'packaging/lib/app.mjs', 'packaging/lib/runtime.mjs', 'packaging/lib/util.mjs', 'packaging/lib/pe.mjs') }}-${{ inputs.upstream_ref }}
+          key: portable-v1-${{ hashFiles('packaging/sources.json', 'packaging/mods/**', 'packaging/patches/**', 'packaging/build.mjs', 'packaging/lib/app.mjs', 'packaging/lib/runtime.mjs', 'packaging/lib/prowlarr.mjs', 'packaging/lib/plugins.mjs', 'packaging/lib/util.mjs', 'packaging/lib/pe.mjs') }}-${{ inputs.upstream_ref }}
           restore-keys: |
             portable-v1-
 
