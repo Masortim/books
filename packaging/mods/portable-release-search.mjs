@@ -29,10 +29,18 @@ export function portableBookTitle(query: ReleaseQuery): string | undefined {
 }
 `;
 
+const RETRY_BUDGET_TS = `    const timeoutMs = Math.min(configuredTimeoutMs, managerRemainingMs);
+    const deadline = AbortSignal.timeout(timeoutMs);
+    // A catalogue page can take several seconds. Don't turn a valid answer (even a miss)
+    // into a timeout by starting another multi-page search in the last few seconds.
+    const catalogue = config.managerId == null && ['libgen', 'annas-archive'].includes(config.adapterType);
+    const retryUntil = Date.now() + timeoutMs - 7_000;
+    const canRetry = () => !deadline.aborted && (!catalogue || Date.now() <= retryUntil);`;
+
 const FALLBACK_TS = `      // One bounded retry on a miss, including a page of entirely unusable releases.
       // A transport error (including a rate limit) goes straight to the existing catch.
       const shorter = portableBookTitle(query);
-      if (shorter && !deadline.aborted && releases.every((candidate) => rejectRelease(candidate, query) !== null)) {
+      if (shorter && canRetry() && releases.every((candidate) => rejectRelease(candidate, query) !== null)) {
         indexerScopedQuery = { ...query, title: shorter, author: null, isbn13: null, isbn13s: [] };
         indexerQuery = { kind: 'titleAuthor', value: shorter };
         const extra = await withDeadline(
@@ -60,16 +68,17 @@ function makeService(
   search: ReturnType<typeof vi.fn>,
   priorities: (number | null)[] = [15],
   lock: Pick<IndexerOperationLock, 'run'> = new IndexerOperationLock(),
+  adapterType = 'torznab',
 ) {
   const configs = priorities.map((managerPriority, i) => ({
-    id: i + 1, adapterType: 'torznab', name: 'Books', disabledMediaKinds: [], categories: { ebook: [7020] },
+    id: i + 1, adapterType, name: 'Books', disabledMediaKinds: [], categories: { ebook: [7020] },
     managerId: managerPriority == null ? null : 1, managerPriority, perIndexerTimeoutSeconds: 10, overallSearchBudgetSeconds: 30,
   }));
   const indexers = {
     resolveEnabledConfigs: async () => configs, resolveConfig: async (id: number) => configs[id - 1],
     countSources: async () => ({ configured: configs.length, enabled: configs.length }), recordSearchOutcomes: async () => {},
   };
-  const registry = { find: () => ({ mediaKinds: ['ebook'], search }), seedsBack: () => true, delivery: () => 'torrent' };
+  const registry = { find: () => ({ mediaKinds: ['ebook'], supportsIsbnSearch: true, search }), seedsBack: () => true, delivery: () => 'torrent' };
   const automation = { get: async () => ({ profiles: emptyReleaseProfiles() }) };
   return new IndexerSearchService(indexers as never, registry as never, automation as never, lock as never);
 }
@@ -101,6 +110,25 @@ it('can recover from entirely filtered hits, but never retries a throttle or a u
   const match = vi.fn().mockResolvedValue([candidate]);
   await makeService(match).search(request);
   expect(match).toHaveBeenCalledTimes(1);
+});
+
+it.each(['libgen', 'annas-archive'])('does not spend the last seconds of a slow %s search on another query', async (type) => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    for (const isbn13 of [null, '9780441172719']) {
+      const search = vi.fn().mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 8_000);
+        return [];
+      }).mockRejectedValue(new IndexerSearchException('timeout', 'too late'));
+      const service = makeService(search, [null], undefined, type);
+      expect((await service.search({ ...request, isbn13 })).indexers[0]).toMatchObject({ ok: true, count: 0 });
+      expect(search).toHaveBeenCalledTimes(1);
+    }
+    const quick = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([candidate]);
+    expect((await makeService(quick, [null], undefined, type).search(request)).releases).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('returns a timeout instead of waiting forever for an indexer operation lock', async () => {
@@ -159,6 +187,12 @@ export const portableReleaseSearchMod = {
       const boundedSearch = `        const configuredDeadline = config.managerId == null ? undefined : managerDeadlines.get(config.managerId);\n        const deadlineAt = Math.min(now + MAX_TOTAL_SEARCH_MS, configuredDeadline ?? Number.POSITIVE_INFINITY);\n        if (deadlineAt <= Date.now()) {\n          outcomes.push({ config, releases: [], failure: 'timeout', error: 'The overall indexer search budget expired before this source started' });\n          continue;\n        }\n        try {\n          const operation = this.searchOne(config, query, deadlineAt);\n          const bounded = withDeadline(operation, AbortSignal.timeout(Math.max(1, deadlineAt - Date.now())),\n            () => new IndexerSearchException('timeout', config.name + ' exceeded the overall search budget'));\n          outcomes.push(await bounded);\n        } catch (error) {\n          outcomes.push({ config, releases: [], failure: 'timeout', error: error instanceof Error ? error.message : String(error) });\n        }`;
       next = replaceOnce(next, searchLine, boundedSearch,
         { modId: MOD_ID, file: SERVICE, marker: 'The overall indexer search budget expired' });
+      next = replaceOnce(next, '    const deadline = AbortSignal.timeout(Math.min(configuredTimeoutMs, managerRemainingMs));', RETRY_BUDGET_TS,
+        { modId: MOD_ID, file: SERVICE, marker: 'const retryUntil = Date.now() + timeoutMs' });
+      for (const kind of ['isbn', 'titleAuthor']) {
+        const miss = `releases.length === 0 && indexerQuery.kind === '${kind}'`;
+        next = replaceOnce(next, miss, `${miss} && canRetry()`, { modId: MOD_ID, file: SERVICE, marker: `${miss} && canRetry()` });
+      }
       next = replaceOnce(next, /^      if \(releases\.length === 0 && config\.autoExpandCategories\b/m,
         (anchor) => FALLBACK_TS + anchor, { modId: MOD_ID, file: SERVICE, marker: 'const shorter = portableBookTitle(query);' });
       return next;
@@ -239,6 +273,7 @@ export const portableReleaseSearchMod = {
     const { text } = readSource(srcDir, SERVICE);
     const picker = readSource(srcDir, PICKER).text;
     if (!text.includes('const shorter = portableBookTitle(query);') || !text.includes('a.managerPriority ?? 0') ||
+        !text.includes('const retryUntil = Date.now() + timeoutMs') || !text.includes('shorter && canRetry()') ||
         !text.includes('MAX_TOTAL_SEARCH_MS = 45_000') || !text.includes('overall indexer search budget expired before this source started') ||
         !text.includes('withDeadline(operation, AbortSignal.timeout') ||
         !readSource(srcDir, 'client/src/features/book-requests/composables/useReleasePicker.ts').text.includes('SEARCH_REQUEST_TIMEOUT_MS = 60_000') ||
