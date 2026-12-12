@@ -23,9 +23,19 @@ import { IndexerRepository } from './indexer.repository';
 import { PluginIndexerAdapter } from './plugins/plugin-host';
 import { PluginLoaderService } from './plugins/plugin-loader.service';
 
+// One results page is what a probe reads, and the bundled plugins measure that at three to eight
+// seconds per mirror. Ten seconds leaves room for a slow page and still tells a stalled mirror
+// apart from a working one: a shorter window reports a slow network as a dead source.
 const TEST_MS = 10_000;
+// Anna's Archive also runs its Library Genesis fallback inside its own seventeen-second budget, so
+// a ten-second probe would fail every launch whose fallback works. A source that fails its check is
+// off until a later launch answers, which is why the window errs long rather than short.
+const ANNA_TEST_MS = 20_000;
 const TIMEOUT_STREAK = 3;
 const LIBGEN_MIRRORS = ['https://libgen.li', 'https://libgen.bz', 'https://libgen.gl', 'https://libgen.la', 'https://libgen.vg'];
+// What a mirror that answered nothing looks like. A hang costs a whole request ceiling; a refused
+// connection costs a millisecond and may answer on the next launch.
+const HANGING = /did not answer in time|timed out|timeout|operation was aborted/i;
 const ebookFormats = 'epub,fb2,pdf,djvu,mobi,azw,azw3';
 // Z-Library requires an API origin and a credential chosen by the user. Never add it here.
 const defaults: Record<string, IndexerSettings> = {
@@ -39,9 +49,32 @@ const defaults: Record<string, IndexerSettings> = {
 };
 
 // Only the alternate catalogue's order changes. Never add Anna's mirrors or copy credentials.
-function settingsFor(type: string, first?: string): IndexerSettings {
-  if (type !== 'annas-archive' || !first || !LIBGEN_MIRRORS.includes(first)) return defaults[type];
-  return { ...defaults[type], libgenMirrors: [first, ...LIBGEN_MIRRORS.filter((url) => url !== first)].join(',') };
+// Mirrors that hung on this launch's probe go last: the fallback spends one budget, and a mirror
+// that never answers spends all of it before the next one is even asked.
+function orderedMirrors(first: string | undefined, hanging: string[]): string[] {
+  const rest = LIBGEN_MIRRORS.filter((url) => url !== first);
+  return [...(first ? [first] : []), ...rest.filter((url) => !hanging.includes(url)), ...rest.filter((url) => hanging.includes(url))];
+}
+
+function settingsFor(type: string, first?: string, hanging: string[] = []): IndexerSettings {
+  if (type !== 'annas-archive') return defaults[type];
+  // Only a mirror that answered a probe this launch leads: the configured base URL is not proof,
+  // and a dead one in front of the fallback burns the whole search budget on its own.
+  const working = first && LIBGEN_MIRRORS.includes(first) ? first : undefined;
+  return { ...defaults[type], libgenMirrors: orderedMirrors(working, hanging).join(',') };
+}
+
+/** The launcher reorders this list between launches, so the same set of mirrors is still ours. */
+function managedMirrors(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const urls = value.split(',').map((url) => url.trim()).filter(Boolean);
+  return urls.length === LIBGEN_MIRRORS.length && LIBGEN_MIRRORS.every((url) => urls.includes(url));
+}
+
+function isManagedSettings(type: string, settings: IndexerSettings): boolean {
+  if (type !== 'annas-archive') return isDeepStrictEqual(settings, defaults[type]);
+  return managedMirrors(settings.libgenMirrors) &&
+    isDeepStrictEqual({ ...settings, libgenMirrors: defaults[type].libgenMirrors }, defaults[type]);
 }
 
 interface ManagedSource {
@@ -49,21 +82,20 @@ interface ManagedSource {
   name: string;
   baseUrl: string;
   quarantined?: boolean;
-  libgenFirst?: string;
   handledTimeoutAt?: string;
 }
 
 interface SourceState {
-  version: 2 | 3;
+  version: 2 | 3 | 4;
   done: string[];
   managed: Record<string, ManagedSource>;
 }
 
 function readState(file: string): SourceState {
-  if (!existsSync(file)) return { version: 3, done: [], managed: {} };
+  if (!existsSync(file)) return { version: 4, done: [], managed: {} };
   const saved = JSON.parse(readFileSync(file, 'utf8'));
   if (Array.isArray(saved)) return { version: 2, done: saved, managed: {} };
-  if (![2, 3].includes(saved?.version) || !Array.isArray(saved.done) || !saved.managed || typeof saved.managed !== 'object' || Array.isArray(saved.managed)) {
+  if (![2, 3, 4].includes(saved?.version) || !Array.isArray(saved.done) || !saved.managed || typeof saved.managed !== 'object' || Array.isArray(saved.managed)) {
     throw new Error('Invalid portable-book-sources.json');
   }
   return saved as SourceState;
@@ -93,7 +125,7 @@ function matchesDefault(row: IndexerItem, source: IndexerAdapterDescriptor, mana
     if (row.name !== managed.name || (row.baseUrl !== managed.baseUrl && !wrongDefault)) return false;
   }
   if (legacy && type === 'annas-archive' && isOldAnna(row.settings)) return true;
-  return isDeepStrictEqual(row.settings, settingsFor(type, managed?.libgenFirst));
+  return isManagedSettings(type, row.settings);
 }
 
 function needsAlternative(row: IndexerItem, managed: ManagedSource): boolean {
@@ -105,7 +137,11 @@ function needsAlternative(row: IndexerItem, managed: ManagedSource): boolean {
 // policy. A home page, HTTP 403, or even HTTP 200 with no catalogue is not proof of a working search.
 // Probe before writing: BookOrbit does not allow removing an individual plugin-backed row, and a
 // timed-out test for a discarded mirror must never overwrite the winning mirror's health stamp.
-async function probe(adapter: PluginIndexerAdapter, config: ResolvedIndexerConfig, signal = AbortSignal.timeout(TEST_MS)): Promise<IndexerTestResult> {
+async function probe(
+  adapter: PluginIndexerAdapter,
+  config: ResolvedIndexerConfig,
+  signal = AbortSignal.timeout(config.adapterType === 'annas-archive' ? ANNA_TEST_MS : TEST_MS),
+): Promise<IndexerTestResult> {
   try {
     return await withDeadline(adapter.test(config, signal), signal);
   } catch (error) {
@@ -113,27 +149,49 @@ async function probe(adapter: PluginIndexerAdapter, config: ResolvedIndexerConfi
   }
 }
 
-async function selectEndpoint(adapter: PluginIndexerAdapter, config: ResolvedIndexerConfig, preferAlternative: boolean) {
+interface ProbeOutcome {
+  baseUrl: string;
+  result: IndexerTestResult;
+  /** Mirrors that hung on their probe this launch, in the order they were tried. */
+  hanging: string[];
+}
+
+async function selectEndpoint(adapter: PluginIndexerAdapter, config: ResolvedIndexerConfig, preferAlternative: boolean): Promise<ProbeOutcome> {
   const { baseUrl } = config;
-  if (adapter.plugin.type !== 'libgen') return { baseUrl, result: await probe(adapter, config) };
+  if (adapter.plugin.type !== 'libgen') return { baseUrl, result: await probe(adapter, config), hanging: [] };
+  const results = new Map<string, IndexerTestResult>();
   const current = preferAlternative ? null : await probe(adapter, config);
+  if (current) results.set(baseUrl, current);
   if (current && (current.success || /429|rate limit|throttl/i.test(current.error ?? ''))) {
-    return { baseUrl, result: current };
+    return { baseUrl, result: current, hanging: [] };
   }
 
-  // Only on a failed test or repeated real search timeouts. The remaining pinned mirrors share
-  // one deadline. Cancel losers as soon as a usable catalogue answers. No user query is replayed.
+  // Only on a failed test or repeated real search timeouts. Every remaining pinned mirror is asked
+  // at the same time, each on its own deadline: a mirror that hangs must not spend the window the
+  // others need, which is one request ceiling of twenty-five seconds on this host. Cancel losers as
+  // soon as a usable catalogue answers. No user query is replayed.
   const stop = new AbortController();
-  const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(TEST_MS)]);
+  const attempts = LIBGEN_MIRRORS.filter((url) => url !== baseUrl).map(async (url) => {
+    const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(TEST_MS)]);
+    const result = await probe(adapter, { ...config, baseUrl: url }, signal);
+    results.set(url, result);
+    if (!result.success) throw new Error('Mirror test failed');
+    return { baseUrl: url, result };
+  });
+  // Every mirror whose probe hung, the configured one included: the fallback list must not lead
+  // with an address that spent a whole request ceiling and answered nothing.
+  const hanging = (): string[] => LIBGEN_MIRRORS.filter((url) => {
+    const result = results.get(url);
+    return result !== undefined && !result.success && HANGING.test(result.error ?? '');
+  });
   try {
-    return await Promise.any(LIBGEN_MIRRORS.filter((url) => url !== baseUrl).map(async (url) => {
-      const result = await probe(adapter, { ...config, baseUrl: url }, signal);
-      if (!result.success) throw new Error('Mirror test failed');
-      return { baseUrl: url, result };
-    }));
+    const winner = await Promise.any(attempts);
+    return { ...winner, hanging: hanging() };
   } catch {
     // A stale streak is not a reason to disable a working source if there is no better mirror.
-    return { baseUrl, result: current ?? await probe(adapter, config) };
+    const result = current ?? await probe(adapter, config);
+    results.set(baseUrl, result);
+    return { baseUrl, result, hanging: hanging() };
   } finally {
     stop.abort();
   }
@@ -165,6 +223,11 @@ export class PortableBookSourcesService implements OnApplicationBootstrap {
     if (installed?.schemaVersion !== 1) return;
     const file = join(dir, 'portable-book-sources.json');
     const state = readState(file);
+    // Version four records a settled mirror only when one was actually chosen. Older files may hold
+    // a stamp from a launch that found nothing, which kept a dead address in place for good.
+    if (state.version < 4) {
+      for (const entry of Object.values(state.managed)) delete entry.handledTimeoutAt;
+    }
     const { indexers } = await this.indexers.findAll();
     const adapters = this.registry.describe().filter(({ type, version, builtIn, delivery, requiresCredential }) => {
       const entry = installed.plugins?.[type];
@@ -176,6 +239,7 @@ export class PortableBookSourcesService implements OnApplicationBootstrap {
     adapters.sort((a, b) => Number(b.type === 'libgen') - Number(a.type === 'libgen'));
     const legacy = state.version === 2;
     let libgenFirst: string | undefined;
+    let libgenHanging: string[] = [];
     for (const source of adapters) {
       const { type, label, defaultBaseUrl, defaultCategories } = source;
       if (!defaultBaseUrl?.startsWith('https://')) continue;
@@ -208,11 +272,11 @@ export class PortableBookSourcesService implements OnApplicationBootstrap {
       }
 
       try {
-        const first = type === 'annas-archive' ? libgenFirst ?? managed?.libgenFirst : undefined;
-        const settings = settingsFor(type, first);
+        const first = type === 'annas-archive' ? libgenFirst : undefined;
+        const settings = settingsFor(type, first, libgenHanging);
         const slow = type === 'libgen' && !!row && needsAlternative(row, managed);
         // A transient, credential-free test config. Only these public file plugins can get here.
-        const { baseUrl, result } = await selectEndpoint(adapter, {
+        const { baseUrl, result, hanging } = await selectEndpoint(adapter, {
           id: row?.id ?? 0, name: label, adapterType: adapter.type, baseUrl: row?.baseUrl ?? defaultBaseUrl, settings,
           managerId: null, managerPriority: null, color: null, credential: null, credentialError: null,
           allowPrivateAddress: false, networkProfile: null, categories: defaultCategories, disabledMediaKinds: [],
@@ -232,29 +296,38 @@ export class PortableBookSourcesService implements OnApplicationBootstrap {
           const patch: UpdateIndexerDto = {};
           if (baseUrl !== row.baseUrl) patch.baseUrl = baseUrl;
           if (!isDeepStrictEqual(settings, row.settings)) patch.settings = settings;
+          // A source this launcher disabled is turned back on as soon as it answers again. Only a
+          // row in quarantine is reached here, so a source the operator switched off stays off, and
+          // leaving a recovered source disabled would just hand back a dead source to find.
+          if (result.success && !row.enabled) patch.enabled = true;
           if (!result.success && row.enabled) patch.enabled = false;
           if (Object.keys(patch).length) await this.indexers.update(row.id, patch);
           if (patch.baseUrl) this.logger.log('Library Genesis selected a different mirror after ' + (slow ? 'repeated search timeouts' : 'a failed test'));
+          // Only a mirror that was actually replaced counts as handled: a launch that found nothing
+          // usable has to look again next time, or the source keeps a dead address for good.
+          if (slow && row.lastSearchAt && baseUrl !== row.baseUrl) managed.handledTimeoutAt = row.lastSearchAt;
           managed.baseUrl = baseUrl;
-          if (slow && row.lastSearchAt) managed.handledTimeoutAt = row.lastSearchAt;
           if (result.success) {
-            if (!row.enabled) this.logger.warn(type + ' is reachable again; it remains disabled until you enable it');
+            if (patch.enabled === true) this.logger.warn(type + ' answered its live check again and was re-enabled');
             delete managed.quarantined;
           } else {
             managed.quarantined = true;
             if (row.enabled) this.logger.warn(type + ' failed its live availability check and was disabled');
           }
         }
-        if (first) managed.libgenFirst = first;
-        if (type === 'libgen' && result.success && row?.enabled !== false) libgenFirst = baseUrl;
+        if (type === 'libgen') {
+          libgenHanging = hanging;
+          // Only a mirror that answered becomes the head of Anna's fallback list.
+          if (result.success && row?.enabled !== false) libgenFirst = baseUrl;
+        }
         saveState(file, state);
         await this.repo.recordTestResult(managed.id, result.success, result.success ? null : (result.error ?? 'Unknown error'));
       } catch {
         this.logger.warn('Could not configure portable book source ' + type);
       }
     }
-    if (state.version === 2) {
-      state.version = 3;
+    if (state.version !== 4) {
+      state.version = 4;
       saveState(file, state);
     }
   }
@@ -389,7 +462,9 @@ it('uses an adapter-verified mirror, remembers the selected URL on restart and t
   expect(f.test.mock.calls.every(([config]) => config.credential === null && !config.allowPrivateAddress)).toBe(true);
   const alternatives = probe.mock.calls.slice(1);
   expect(alternatives.map(([config]) => config.baseUrl)).toEqual(mirrors.slice(1));
-  expect(alternatives.every(([, signal]) => signal === alternatives[0][1] && signal?.aborted)).toBe(true);
+  // Each alternative gets its own deadline, so one hanging mirror cannot spend the others' window.
+  expect(alternatives.every(([, signal]) => signal instanceof AbortSignal && signal.aborted)).toBe(true);
+  expect(new Set(alternatives.map(([, signal]) => signal)).size).toBe(alternatives.length);
   probe.mockClear();
   await f.seed();
   expect(probe.mock.calls.map(([config]) => config.baseUrl)).toEqual([mirrors[1]]);
@@ -445,7 +520,7 @@ it('does not rotate for a single failure, rate limit, or when no alternative pas
   expect(row.enabled).toBe(true);
 });
 
-it('does not persist a failed mirror and keeps recovered quarantined sources disabled', async () => {
+it('does not persist a failed mirror and turns a source it disabled back on once one answers', async () => {
   const f = fixture('libgen');
   const row = f.legacy('libgen');
   f.test.mockResolvedValue(failed);
@@ -454,11 +529,64 @@ it('does not persist a failed mirror and keeps recovered quarantined sources dis
   expect(f.state().managed.libgen).toMatchObject({ baseUrl: mirrors[0], quarantined: true });
   f.test.mockImplementation(async ({ baseUrl }) => baseUrl === mirrors[3] ? ok : failed);
   await f.seed();
-  expect(row).toMatchObject({ baseUrl: mirrors[3], enabled: false });
+  expect(row).toMatchObject({ baseUrl: mirrors[3], enabled: true });
   expect(f.state().managed.libgen.quarantined).toBeUndefined();
+  expect(f.recordTestResult).toHaveBeenLastCalledWith(row.id, true, null);
+  // Back in service, so the next launch simply tests it like any other source.
   f.test.mockClear();
   await f.seed();
-  expect(f.test).not.toHaveBeenCalled();
+  expect(f.test).toHaveBeenCalledTimes(1);
+});
+
+it('looks again on the next launch when no mirror answered, instead of settling a dead address', async () => {
+  const f = fixture('libgen');
+  const row = f.legacy('libgen', { ...timeout, baseUrl: mirrors[4] });
+  f.test.mockResolvedValue({ success: false, error: 'The operation was aborted due to timeout' });
+  await f.seed();
+  expect(f.state().managed.libgen.handledTimeoutAt).toBeUndefined();
+  expect(row.enabled).toBe(false);
+  expect(f.test.mock.calls.length).toBeGreaterThan(1);
+  f.test.mockClear();
+  f.update.mockClear();
+  f.test.mockImplementation(async ({ baseUrl }) => baseUrl === mirrors[2] ? ok : failed);
+  await f.seed();
+  expect(row).toMatchObject({ baseUrl: mirrors[2], enabled: true });
+  expect(f.state().managed.libgen.baseUrl).toBe(mirrors[2]);
+  expect(f.test.mock.calls.map(([config]) => config.baseUrl)).toContain(mirrors[2]);
+});
+
+it('leads the alternate catalogue with a mirror that answered and keeps a hanging one last', async () => {
+  const f = fixture(anna, 'libgen');
+  f.test.mockImplementation(async ({ baseUrl, name }) => {
+    if (name === anna) return ok;
+    if (baseUrl === mirrors[0]) return { success: false, error: 'The operation was aborted due to timeout' };
+    if (baseUrl === mirrors[1]) return { success: false, error: 'fetch failed' };
+    return baseUrl === mirrors[2] ? ok : { success: false, error: 'The operation was aborted due to timeout' };
+  });
+  await f.seed();
+  const [libgen, archive] = f.rows;
+  expect(libgen.baseUrl).toBe(mirrors[2]);
+  expect(archive.settings.libgenMirrors).toBe([mirrors[2], mirrors[1], mirrors[0], mirrors[3], mirrors[4]].join(','));
+});
+
+it('never leads the alternate catalogue with a mirror that answered nothing', async () => {
+  const f = fixture(anna, 'libgen');
+  const archive = f.add(anna, {
+    baseUrl: 'https://annas-archive.example',
+    settings: { ebookFormats: formats, extraMirrors: '', libgenFallback: true, libgenMirrors: mirrors.join(','), flareSolverrUrl: '' },
+  });
+  const libgen = f.add('libgen', { ...timeout, baseUrl: mirrors[4] });
+  writeFileSync(f.file, JSON.stringify({ version: 3, done: [anna, 'libgen'], managed: {
+    [anna]: { id: archive.id, name: anna, baseUrl: archive.baseUrl },
+    libgen: { id: libgen.id, name: 'libgen', baseUrl: mirrors[4] },
+  } }));
+  f.test.mockImplementation(async ({ name }) => name === anna
+    ? { success: false, error: "Anna's Archive answered with a DDoS-Guard check" }
+    : { success: false, error: 'The operation was aborted due to timeout' });
+  await f.seed();
+  // The configured mirror is dead, so nothing is promoted ahead of the plugin's own order.
+  expect(libgen.enabled).toBe(false);
+  expect(archive.settings.libgenMirrors).toBe(mirrors.join(','));
 });
 
 it('migrates the exact old Anna settings once, before the live check, and respects a later opt-out', async () => {
@@ -468,7 +596,7 @@ it('migrates the exact old Anna settings once, before the live check, and respec
   await f.seed();
   expect(row.settings).toMatchObject({ libgenFallback: true, extraMirrors: '' });
   expect(row.enabled).toBe(true);
-  expect(f.state().version).toBe(3);
+  expect(f.state().version).toBe(4);
   row.settings = legacyAnna;
   await f.seed();
   await f.seed();
@@ -510,7 +638,8 @@ export const portableBookSourcesMod = {
     if (!text.includes(IMPORT) || !/providers:\s*\[[\s\S]*?\bPortableBookSourcesService,/.test(text) ||
         !readSource(srcDir, HOST).text.includes('this.plugin.test(toPluginConfig(config), this.host(config, signal))') ||
         !service.includes('await this.indexers.create(') || !service.includes('withDeadline(adapter.test(config, signal), signal)') ||
-        !service.includes('libgenFallback: true') || !service.includes('failed its live availability check and was disabled')) {
+        !service.includes('libgenFallback: true') || !service.includes('failed its live availability check and was disabled') ||
+        !service.includes('answered its live check again and was re-enabled') || !service.includes('baseUrl !== row.baseUrl) managed.handledTimeoutAt')) {
       throw new Error(`[mod:${MOD_ID}] Direct book source setup is missing`);
     }
   },
