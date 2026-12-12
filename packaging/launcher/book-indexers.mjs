@@ -15,7 +15,7 @@ const NATIVE = [
 const CORE = new Set(['internetarchive', 'ebookbay', 'bigfangroup', 'noname-club', 'megapeer', 'torrentby', 'nzbindex', 'knaben']);
 const MAX_PARALLEL_HEALTH_CHECKS = 8;
 
-export function bookIndexerMode(value = 'all') {
+export function bookIndexerMode(value = 'core') {
   const mode = String(value).trim().toLowerCase();
   return mode === 'all' || mode === 'core' ? mode : 'off';
 }
@@ -28,13 +28,13 @@ function save({ file, state }) {
 
 /** Prepare before starting Prowlarr, including on an upgrade from the one-source build.
  * A completed slug stays completed even if the user later removes the indexer. */
-export function prepareBookIndexers(root, mode = 'all', log = () => {}) {
+export function prepareBookIndexers(root, mode = 'core', log = () => {}) {
   const runtime = path.join(root, 'runtime', 'prowlarr');
   const data = path.join(root, 'data', 'prowlarr');
   const definitions = path.join(data, 'Definitions');
   const file = path.join(data, 'portable-book-indexers.json');
   const legacy = path.join(data, '.portable-indexer-pending');
-  const plan = { file, state: { version: 1, sources: {}, unavailable: {} }, pending: [], sources: [] };
+  const plan = { file, state: { version: 1, sources: {}, unavailable: {} }, pending: [], sources: [], excluded: [] };
   plan.state.unavailable ??= {};
   fs.mkdirSync(data, { recursive: true });
   if (fs.existsSync(file)) {
@@ -61,7 +61,7 @@ export function prepareBookIndexers(root, mode = 'all', log = () => {}) {
   for (const { id, name, baseUrl, sha256 } of catalog) {
     const source = { id, name, baseUrl, protocol: 'torrent', implementation: 'Cardigann', configContract: 'CardigannSettings' };
     if (mode === 'core' && !CORE.has(id)) {
-      if (plan.state.sources[id] === 'done') plan.sources.push(source);
+      if (plan.state.sources[id] === 'done') plan.excluded.push(source);
       continue;
     }
     plan.sources.push(source);
@@ -79,8 +79,8 @@ export function prepareBookIndexers(root, mode = 'all', log = () => {}) {
     }
   }
   for (const source of NATIVE) {
-    if (mode !== 'all' && !CORE.has(source.id)) {
-      if (plan.state.sources[source.id] === 'done') plan.sources.push(source);
+    if (mode === 'core' && !CORE.has(source.id)) {
+      if (plan.state.sources[source.id] === 'done') plan.excluded.push(source);
       continue;
     }
     plan.sources.push(source);
@@ -130,6 +130,10 @@ function exactDefinition(row, source) {
     return row.definitionName === source.id || field(row, 'definitionFile') === source.id;
   }
   return true;
+}
+
+function unchangedManagedDefinition(row, source) {
+  return exactDefinition(row, source) && field(row, 'baseUrl') === source.baseUrl;
 }
 
 /** Check only our pinned default entries; custom/user indexers and intentionally disabled rows stay untouched. */
@@ -224,15 +228,31 @@ async function seedOne(plan, request, profileId, existing, source, unavailableTh
   save(plan);
 }
 
+/** When core is selected, turn off only catalog rows this launcher created; leave custom sources alone. */
+async function disableExcludedSources(plan, request, existing, log) {
+  for (const source of plan.excluded ?? []) {
+    const item = existing.find((row) => unchangedManagedDefinition(row, source));
+    if (!item?.enable) continue;
+    try {
+      await request(`indexer/${item.id}?forceSave=true`, 'PUT', { ...item, enable: false });
+      item.enable = false;
+      log(`Prowlarr ${source.id} is outside the selected core set and was disabled`);
+    } catch (error) {
+      log(`Prowlarr ${source.id} is outside the core set; could not disable it (${error.message})`);
+    }
+  }
+}
+
 /** One broken definition must not abort the rest or prevent BookOrbit from starting. */
 export async function seedBookIndexers(plan, request, profileId, { log = () => {}, cancelled = () => false } = {}) {
-  if (!plan?.sources.length && !plan?.pending.length) return;
+  if (!plan?.sources.length && !plan?.pending.length && !plan?.excluded?.length) return;
   const until = Date.now() + 30_000;
   const unavailableThisRun = new Set();
   for (let attempt = 1; attempt <= 3 && !cancelled(); attempt++) {
     try {
       const existing = await request('indexer');
       if (!Array.isArray(existing)) throw new Error('invalid indexer list');
+      if (attempt === 1 && plan.excluded?.length) await disableExcludedSources(plan, request, existing, log);
       if (attempt === 1 && plan.sources.length) await checkExistingSources(plan, request, existing, { log, cancelled, until });
       const queue = plan.pending.filter(({ id }) =>
         plan.state.sources[id] !== 'done' && plan.state.sources[id] !== 'external' && !unavailableThisRun.has(id));

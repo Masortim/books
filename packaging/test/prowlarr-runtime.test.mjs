@@ -240,7 +240,7 @@ test('first launch probes sources before enabling and restarts quarantine source
   const xml = path.join(data, 'config.xml');
   const config = fs.readFileSync(xml, 'utf8');
   assert.match(config, /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
-  const plan = prepareBookIndexers(root);
+  const plan = prepareBookIndexers(root, 'all');
   fs.writeFileSync(db, '');
   assert.match(fs.readFileSync(path.join(data, 'Definitions', 'noname-club.yml'), 'utf8'), /id: noname-club/);
   const { calls, request, rows } = fakeProwlarr();
@@ -273,7 +273,7 @@ test('first launch probes sources before enabling and restarts quarantine source
   rows.shift();
   rows[0].enable = false;
   const restarted = fakeProwlarr(rows);
-  await seedBookIndexers(prepareBookIndexers(root), restarted.request, 9);
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), restarted.request, 9);
   assert.equal(restarted.calls.filter(([route]) => route === 'indexer/test').length, 4);
   assert.equal(restarted.calls.filter(([, method]) => method === 'PUT').length, 0);
 });
@@ -282,24 +282,24 @@ test('a failed initial Prowlarr probe leaves that endpoint out and retries on th
   const { root } = install(t);
   const initial = fakeProwlarr();
   const warnings = [];
-  await seedBookIndexers(prepareBookIndexers(root), (route, method, body) => {
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), (route, method, body) => {
     if (route === 'indexer/test' && body.name === 'Internet Archive') throw new Error('HTTP 404');
     return initial.request(route, method, body);
   }, 1, { log: (message) => warnings.push(message) });
   assert.equal(initial.rows.some((row) => row.name === 'Internet Archive'), false);
   assert.match(warnings.join(' '), /internetarchive setup .*live availability check failed/);
 
-  await seedBookIndexers(prepareBookIndexers(root), initial.request, 1);
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), initial.request, 1);
   assert.equal(initial.rows.some((row) => row.name === 'Internet Archive'), true);
 });
 
 test('offline seeded sources are quarantined, then require an explicit re-enable after recovery', async (t) => {
   const { root, data } = install(t);
   const initial = fakeProwlarr();
-  await seedBookIndexers(prepareBookIndexers(root), initial.request, 1);
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), initial.request, 1);
   const archive = initial.rows.find((row) => row.name === 'Internet Archive');
   const warnings = [];
-  await seedBookIndexers(prepareBookIndexers(root), (route, method, body) => {
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), (route, method, body) => {
     if (route === 'indexer/test' && body.name === 'Internet Archive') throw new Error('HTTP 400');
     return initial.request(route, method, body);
   }, 1, { log: (message) => warnings.push(message) });
@@ -310,7 +310,7 @@ test('offline seeded sources are quarantined, then require an explicit re-enable
 
   const recovered = fakeProwlarr(initial.rows);
   const recoveryLog = [];
-  await seedBookIndexers(prepareBookIndexers(root), recovered.request, 1, { log: (message) => recoveryLog.push(message) });
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), recovered.request, 1, { log: (message) => recoveryLog.push(message) });
   assert.equal(archive.enable, false);
   assert.equal(recovered.calls.filter(([, method]) => method === 'PUT').length, 0);
   assert.match(recoveryLog.join(' '), /is reachable again; it remains disabled until you enable it/);
@@ -319,11 +319,11 @@ test('offline seeded sources are quarantined, then require an explicit re-enable
 test('a rate-limited health check never disables an otherwise working source', async (t) => {
   const { root } = install(t);
   const initial = fakeProwlarr();
-  await seedBookIndexers(prepareBookIndexers(root), initial.request, 1);
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), initial.request, 1);
   const archive = initial.rows.find((row) => row.name === 'Internet Archive');
   const warnings = [];
   const { request: healthyRequest } = fakeProwlarr(initial.rows);
-  await seedBookIndexers(prepareBookIndexers(root), (route, method, body) => {
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), (route, method, body) => {
     if (route === 'indexer/test' && body.name === 'Internet Archive') throw new Error('Prowlarr POST indexer/test: HTTP 429');
     return healthyRequest(route, method, body);
   }, 1, { log: (message) => warnings.push(message) });
@@ -341,7 +341,7 @@ test('upgrade respects a removed Internet Archive, renamed/disabled indexers, co
     { id: 12, name: 'extra', enable: false },
     { id: 13, name: 'User NZB', implementation: 'NzbIndex', enable: false },
   ]);
-  await seedBookIndexers(prepareBookIndexers(root), request, 1);
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), request, 1);
   assert.equal(fs.readFileSync(updated, 'utf8'), 'refreshed by Prowlarr');
   assert.deepEqual(rows.map((row) => row.name), ['User name', 'extra', 'User NZB', 'Knaben', 'Anidex']);
   assert.ok(rows.slice(0, 3).every(({ enable }) => !enable));
@@ -351,7 +351,7 @@ test('a failed enable is retried only for the created id, and does not block oth
   const { root } = install(t);
   const { request, rows } = fakeProwlarr();
   let interrupted = false;
-  await seedBookIndexers(prepareBookIndexers(root), (route, method, body) => {
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), (route, method, body) => {
     if (method === 'PUT' && body.name === 'Internet Archive') {
       interrupted = true;
       throw new Error('interrupted');
@@ -362,7 +362,7 @@ test('a failed enable is retried only for the created id, and does not block oth
   assert.equal(rows[0].enable, false);
   assert.ok(rows.slice(1).every((row) => row.enable));
   const restarted = fakeProwlarr(rows);
-  await seedBookIndexers(prepareBookIndexers(root), restarted.request, 1);
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), restarted.request, 1);
   assert.equal(restarted.calls[0][0], 'indexer');
   assert.equal(restarted.calls.filter(([route]) => route === 'indexer/test').length, 6);
   assert.equal(restarted.calls.at(-1)[0], 'indexer/100?forceSave=true');
@@ -373,7 +373,7 @@ test('will not enable a changed or newly private indexer after an interrupted se
   const { root } = install(t);
   const { request, rows } = fakeProwlarr();
   const warnings = [];
-  await seedBookIndexers(prepareBookIndexers(root), (route, method, body) => {
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), (route, method, body) => {
     const item = request(route, method, body);
     if (method === 'POST' && item.name === 'Internet Archive') item.privacy = 'private';
     return item;
@@ -382,14 +382,31 @@ test('will not enable a changed or newly private indexer after an interrupted se
   assert.match(warnings.join(' '), /not enabling/);
   rows[0].privacy = 'public';
   rows[0].priority = 50;
-  await seedBookIndexers(prepareBookIndexers(root), request, 1);
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), request, 1);
   assert.equal(rows.length, 6);
   assert.equal(rows[0].enable, false);
 });
 
+test('core default disables only launcher-managed extras after an existing all-sources install', async (t) => {
+  const { root } = install(t);
+  const { request, rows } = fakeProwlarr();
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), request, 1);
+  rows.find(({ name }) => name === 'Extra').fields.find(({ name }) => name === 'baseUrl').value = 'https://my-edited-mirror.example/';
+  rows.push({ id: 999, name: 'My custom source', enable: true, protocol: 'torrent', privacy: 'public', implementation: 'Cardigann', fields: [{ name: 'baseUrl', value: 'https://custom.example/' }] });
+
+  const warnings = [];
+  await seedBookIndexers(prepareBookIndexers(root), request, 1, { log: (message) => warnings.push(message) });
+  const enabled = rows.filter(({ enable }) => enable).map(({ name }) => name).sort();
+  assert.deepEqual(enabled, ['Extra', 'Internet Archive', 'Knaben', 'My custom source', 'NZBIndex', 'NoNaMe Club'].sort());
+  assert.equal(rows.find(({ name }) => name === 'Extra').enable, true);
+  assert.equal(rows.find(({ name }) => name === 'Anidex').enable, false);
+  assert.match(warnings.join(' '), /anidex is outside the selected core set and was disabled/);
+  assert.equal(bookIndexerMode(), 'core');
+});
+
 test('the smaller core set, opt-out and a bad optional definition do not affect remaining sources', async (t) => {
   const { root, dir, data, db } = install(t);
-  assert.equal(bookIndexerMode(), 'all');
+  assert.equal(bookIndexerMode(), 'core');
   assert.equal(bookIndexerMode('CORE'), 'core');
   assert.equal(prepareBookIndexers(root, bookIndexerMode('0')), null);
   assert.equal(fs.existsSync(path.join(data, 'Definitions')), false);
@@ -402,7 +419,7 @@ test('the smaller core set, opt-out and a bad optional definition do not affect 
   assert.match(errors.join(' '), /noname-club: checksum mismatch/);
   assert.deepEqual(rows.map((row) => row.name), ['Internet Archive', 'NZBIndex', 'Knaben']);
   fs.writeFileSync(source, definition('noname-club', 'NoNaMe Club'));
-  await seedBookIndexers(prepareBookIndexers(root), request, 2);
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), request, 2);
   assert.deepEqual(rows.slice(3).map((row) => row.name), ['NoNaMe Club', 'Extra', 'Anidex']);
 });
 
