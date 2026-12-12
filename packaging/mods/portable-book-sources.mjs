@@ -8,7 +8,7 @@ const SERVICE = 'server/src/modules/book-request/indexers/portable-book-sources.
 const IMPORT = "import { PortableBookSourcesService } from './indexers/portable-book-sources.service';";
 
 const SERVICE_TS = `
-import { Injectable, Logger, type OnApplicationBootstrap } from '@nestjs/common';
+import { Injectable, Logger, Optional, type OnApplicationBootstrap } from '@nestjs/common';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { IndexerConfigService } from './indexer-config.service';
@@ -18,8 +18,38 @@ import { PluginLoaderService } from './plugins/plugin-loader.service';
 // Z-Library needs a user-chosen API origin and a credential, entered in BookOrbit.
 // Do not automatically send an optional Anna's membership key to additional mirrors.
 const ebookFormats = 'epub,fb2,pdf,djvu,mobi,azw,azw3';
+// Library Genesis mirrors share one catalogue, so a dead default mirror (libgen.li, ...) must not
+// disable the whole source. These are probed at seed time and the first reachable one is used.
+// The same list backs Anna's Archive Library Genesis fallback when that is enabled.
+const LIBGEN_MIRRORS = ['https://libgen.li', 'https://libgen.bz', 'https://libgen.gl', 'https://libgen.la', 'https://libgen.vg'];
+// A FlareSolverr instance lets Anna's Archive pass its DDoS-Guard wall directly. Leave empty to rely
+// on the Library Genesis fallback; set PORTABLE_ANNAS_FLARESOLVERR_URL to enable it in one place.
+const annasFlareSolverrUrl = (process.env.PORTABLE_ANNAS_FLARESOLVERR_URL ?? '').trim();
+const MIRRORS: Record<string, string[]> = { libgen: LIBGEN_MIRRORS };
+type MirrorResolver = (candidates: string[]) => Promise<string | null>;
+
+/**
+ * Probe each candidate origin and return the first that answers, or null if none do. A dead mirror
+ * throws (DNS failure, refused connection, timeout); a live one returns a status, so one 4s budget
+ * covers every candidate in parallel. Kept standalone so it can be injected in tests.
+ */
+const defaultMirrorResolver: MirrorResolver = async (candidates) => {
+  const probe = async (url: string): Promise<boolean> => {
+    const signal = AbortSignal.timeout(4000);
+    try {
+      const response = await fetch(url, { method: 'GET', signal, headers: { 'user-agent': 'Mozilla/5.0' } });
+      response.body?.cancel().catch(() => {});
+      return response.status < 500;
+    } catch {
+      return false;
+    }
+  };
+  const results = await Promise.all(candidates.map(async (url) => ({ url, ok: await probe(url) })));
+  return results.find((result) => result.ok)?.url ?? null;
+};
+
 const defaults: Record<string, Record<string, unknown>> = {
-  'annas-archive': { ebookFormats, extraMirrors: '', libgenFallback: false },
+  'annas-archive': { ebookFormats, extraMirrors: '', libgenFallback: false, libgenMirrors: LIBGEN_MIRRORS.join(','), flareSolverrUrl: annasFlareSolverrUrl },
   libgen: { ebookFormats },
   'project-gutenberg': {},
   librivox: {},
@@ -73,7 +103,53 @@ export class PortableBookSourcesService implements OnApplicationBootstrap {
     private readonly indexers: IndexerConfigService,
     private readonly registry: IndexerRegistry,
     private readonly plugins: PluginLoaderService,
+    @Optional() private readonly resolver: MirrorResolver = defaultMirrorResolver,
   ) {}
+
+  /** Resolve a reachable base URL for adapter types that share a mirror set, else keep the default. */
+  private async resolveMirror(adapterType: string, defaultBaseUrl: string): Promise<string> {
+    const candidates = MIRRORS[adapterType];
+    if (!candidates?.length || !this.resolver) return defaultBaseUrl;
+    const ordered = [defaultBaseUrl, ...candidates.filter((url) => url !== defaultBaseUrl)];
+    const next = await this.resolver(ordered);
+    return next ?? defaultBaseUrl;
+  }
+
+  /**
+   * If the current mirror is dead but another answers, switch to it instead of disabling the source.
+   * Returns true when a working mirror was applied (the source is left disabled, like any recovered one).
+   */
+  private async healMirror(
+    adapterType: string,
+    row: { id: number; baseUrl: string },
+    managed: ManagedSource,
+    state: SourceState,
+    file: string,
+  ): Promise<boolean> {
+    if (!MIRRORS[adapterType]?.length || !this.resolver) return false;
+    const next = await this.resolver([row.baseUrl, ...MIRRORS[adapterType].filter((url) => url !== row.baseUrl)]);
+    if (!next || next === row.baseUrl) return false;
+    const original = managed.baseUrl;
+    try {
+      await this.indexers.update(row.id, { baseUrl: next });
+    } catch {
+      return false;
+    }
+    row.baseUrl = next;
+    try {
+      await withSourceTestTimeout(this.indexers.test(row.id));
+      managed.baseUrl = next;
+      managed.quarantined = true;
+      saveState(file, state);
+      this.logger.warn(adapterType + ' is reachable again on a different mirror; it remains disabled until you enable it');
+      return true;
+    } catch {
+      // The new mirror also fails: roll the base URL back so the user keeps the last known state.
+      try { await this.indexers.update(row.id, { baseUrl: original }); } catch { /* keep */ }
+      row.baseUrl = original;
+      return false;
+    }
+  }
 
   async onApplicationBootstrap(): Promise<void> {
     const dir = process.env.APP_DATA_PATH;
@@ -128,13 +204,16 @@ export class PortableBookSourcesService implements OnApplicationBootstrap {
         }
       } catch {
         if (row.enabled) {
-          try {
-            await this.indexers.update(row.id, { enabled: false });
-            managed.quarantined = true;
-            saveState(file, state);
-            this.logger.warn(type + ' failed its live availability check and was disabled');
-          } catch {
-            this.logger.warn(type + ' failed its live availability check; could not disable it');
+          const healed = await this.healMirror(type, row, managed, state, file);
+          if (!healed) {
+            try {
+              await this.indexers.update(row.id, { enabled: false });
+              managed.quarantined = true;
+              saveState(file, state);
+              this.logger.warn(type + ' failed its live availability check and was disabled');
+            } catch {
+              this.logger.warn(type + ' failed its live availability check; could not disable it');
+            }
           }
         }
       }
@@ -156,7 +235,7 @@ export class PortableBookSourcesService implements OnApplicationBootstrap {
       let created: { id: number } | null = null;
       try {
         created = await this.indexers.create({
-          name: label, adapterType: type, baseUrl: defaultBaseUrl, enabled: false, allowPrivateAddress: false, settings: defaults[type],
+          name: label, adapterType: type, baseUrl: await this.resolveMirror(type, defaultBaseUrl), enabled: false, allowPrivateAddress: false, settings: defaults[type],
         });
         await withSourceTestTimeout(this.indexers.test(created.id));
         await this.indexers.update(created.id, { enabled: true });
@@ -202,7 +281,7 @@ it('does not persist or enable a direct source when its live endpoint test fails
       update: vi.fn(),
       remove: vi.fn().mockResolvedValue({}),
     };
-    const service = new PortableBookSourcesService(indexers as never, registry as never, { directoryForType: () => 'annas-archive' } as never);
+    const service = new PortableBookSourcesService(indexers as never, registry as never, { directoryForType: () => 'annas-archive' } as never, (async () => null) as never);
     await service.seed(dir);
     expect(indexers.create).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
     expect(indexers.test).toHaveBeenCalledWith(42);
@@ -231,7 +310,7 @@ it('configures only untouched public plugins, retries a failed origin and rememb
       update: vi.fn().mockResolvedValue({}),
       remove: vi.fn().mockResolvedValue({}),
     };
-    const service = new PortableBookSourcesService(indexers as never, registry as never, loader as never);
+    const service = new PortableBookSourcesService(indexers as never, registry as never, loader as never, (async () => null) as never);
     await service.seed(dir);
     expect(indexers.create.mock.calls.map(([dto]) => dto.adapterType)).toEqual(['annas-archive', 'libgen']);
     expect(indexers.create.mock.calls[0][0]).toMatchObject({
@@ -243,6 +322,57 @@ it('configures only untouched public plugins, retries a failed origin and rememb
     await service.seed(dir);
     await service.seed(dir);
     expect(indexers.create.mock.calls.map(([dto]) => dto.adapterType)).toEqual(['annas-archive', 'libgen', 'annas-archive']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('uses the first reachable Library Genesis mirror when the default one is unreachable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bookorbit-book-sources-'));
+  try {
+    writeFileSync(join(dir, 'portable-plugin-seed.json'), JSON.stringify({ schemaVersion: 1, plugins: {
+      libgen: { status: 'bundled', version: '1.0.0' },
+    } }));
+    const registry = { describe: () => [{ type: 'libgen', version: '1.0.0', label: 'LibGen', delivery: 'file', requiresCredential: false, defaultBaseUrl: 'https://libgen.li' }] };
+    const indexers = {
+      findAll: vi.fn().mockResolvedValue({ indexers: [] }),
+      create: vi.fn().mockResolvedValue({ id: 7 }),
+      test: vi.fn().mockResolvedValue({ success: true }),
+      update: vi.fn().mockResolvedValue({}),
+      remove: vi.fn().mockResolvedValue({}),
+    };
+    const resolver = vi.fn().mockImplementation(async (urls) => urls.find((u) => u === 'https://libgen.bz') ?? null);
+    const service = new PortableBookSourcesService(indexers as never, registry as never, { directoryForType: () => 'libgen' } as never, resolver as never);
+    await service.seed(dir);
+    expect(indexers.create).toHaveBeenCalledTimes(1);
+    expect(indexers.create.mock.calls[0][0].baseUrl).toBe('https://libgen.bz');
+    expect(indexers.update).toHaveBeenCalledWith(7, { enabled: true });
+    expect(resolver).toHaveBeenCalled();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('heals an already-managed Library Genesis source by switching to a working mirror instead of disabling it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bookorbit-book-sources-'));
+  try {
+    const state = { version: 2, done: ['libgen'], managed: { libgen: { id: 5, name: 'LibGen', baseUrl: 'https://libgen.li' } } };
+    writeFileSync(join(dir, 'portable-plugin-seed.json'), JSON.stringify({ schemaVersion: 1, plugins: { libgen: { status: 'bundled', version: '1.0.0' } } }));
+    writeFileSync(join(dir, 'portable-book-sources.json'), JSON.stringify(state));
+    const registry = { describe: () => [{ type: 'libgen', version: '1.0.0', label: 'LibGen', delivery: 'file', requiresCredential: false, defaultBaseUrl: 'https://libgen.li' }] };
+    const indexers = {
+      findAll: vi.fn().mockResolvedValue({ indexers: [{ id: 5, name: 'LibGen', adapterType: 'libgen', baseUrl: 'https://libgen.li', enabled: true }] }),
+      create: vi.fn(),
+      test: vi.fn().mockRejectedValueOnce(new Error('fetch failed')).mockResolvedValue({ success: true }),
+      update: vi.fn().mockResolvedValue({}),
+      remove: vi.fn().mockResolvedValue({}),
+    };
+    const resolver = vi.fn().mockImplementation(async (urls) => urls.find((u) => u === 'https://libgen.bz') ?? null);
+    const service = new PortableBookSourcesService(indexers as never, registry as never, { directoryForType: () => 'libgen' } as never, resolver as never);
+    await service.seed(dir);
+    expect(indexers.update).toHaveBeenCalledWith(5, { baseUrl: 'https://libgen.bz' });
+    const saved = JSON.parse(readFileSync(join(dir, 'portable-book-sources.json'), 'utf8'));
+    expect(saved.managed.libgen.baseUrl).toBe('https://libgen.bz');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
