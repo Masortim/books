@@ -260,7 +260,7 @@ export class PortableBookSourcesService implements OnApplicationBootstrap {
 `;
 
 const TEST_TS = `
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PortableBookSourcesService } from './portable-book-sources.service';
