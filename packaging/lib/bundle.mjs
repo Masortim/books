@@ -11,7 +11,7 @@ import { IS_WIN, copyDir, directoryStats, formatBytes, hashFile, log, mkdirp, re
 export const BUNDLE_FOLDER = 'BookOrbit-Portable';
 /** Windows Explorer refuses to extract paths longer than 260 characters; leave room for the user's folder. */
 const MAX_RELATIVE_PATH = 170;
-const LAUNCHER_FILES = ['launcher.mjs', 'prowlarr.mjs', 'book-indexers.mjs', 'server-preload.cjs'];
+const LAUNCHER_FILES = ['launcher.mjs', 'prowlarr.mjs', 'book-indexers.mjs', 'domain-health.mjs', 'server-preload.cjs'];
 
 export async function assembleBundle(ctx, state) {
   const { upstream, app, runtime } = state;

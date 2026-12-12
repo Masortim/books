@@ -8,6 +8,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { prepareBookIndexers, seedBookIndexers } from './book-indexers.mjs';
+import { probeDomain } from './domain-health.mjs';
 
 const dataDir = (root) => path.join(root, 'data', 'prowlarr');
 const executable = (root) => path.join(root, 'runtime', 'prowlarr', 'bin', 'Prowlarr.Console.exe');
@@ -205,6 +206,9 @@ export async function startProwlarr({ root, port, logFile, log = () => {}, onSpa
   } catch (error) {
     log(`Prowlarr book definitions: ${error.message}`);
   }
+  // Reachability gate shared by every seed call: a definitively dead/closed domain is
+  // excluded from search before Prowlarr's slower availability test runs, on the user's own network.
+  const probe = (source) => probeDomain(source?.baseUrl, { timeoutMs: 4000, log });
   const recovery = await recoverBundledProwlarr({ root, recorded, log });
   if (recovery.mode === 'attach') {
     const instance = recovery.instance;
@@ -213,7 +217,7 @@ export async function startProwlarr({ root, port, logFile, log = () => {}, onSpa
     try {
       const status = await request('system/status');
       const profiles = await request('appprofile');
-      if (profiles?.[0]?.id) await seedBookIndexers(plan, request, profiles[0].id, { log, cancelled });
+      if (profiles?.[0]?.id) await seedBookIndexers(plan, request, profiles[0].id, { log, cancelled, probe });
       log(`Prowlarr ${status.version}, .NET ${status.runtimeVersion} ready on ${baseUrl(instance.port)} (reused)`);
     } catch (error) {
       log(`reused Prowlarr health check failed: ${error?.message ?? error}`);
@@ -254,7 +258,7 @@ export async function startProwlarr({ root, port, logFile, log = () => {}, onSpa
         throw new Error('Unexpected instance on the Prowlarr port');
       }
       removeSharedAccess(root, log);
-      await seedBookIndexers(plan, request, profiles[0].id, { log, cancelled });
+      await seedBookIndexers(plan, request, profiles[0].id, { log, cancelled, probe });
       log(`Prowlarr ${status.version}, .NET ${status.runtimeVersion} ready on ${baseUrl(port)}`);
       return { prowlarrUrl: baseUrl(port), prowlarrApiKey: apiKey, prowlarrAllowPrivate: true };
     }

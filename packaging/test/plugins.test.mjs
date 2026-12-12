@@ -219,6 +219,7 @@ test('bundle verification: requires pinned plugins and their licence, and checks
     'runtime/launcher/launcher.mjs',
     'runtime/launcher/prowlarr.mjs',
     'runtime/launcher/book-indexers.mjs',
+    'runtime/launcher/domain-health.mjs',
     'runtime/launcher/server-preload.cjs',
     'Start-BookOrbit.cmd',
     'Stop-BookOrbit.cmd',

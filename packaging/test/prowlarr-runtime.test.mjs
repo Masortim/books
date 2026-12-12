@@ -455,6 +455,60 @@ test('recovery stops a bundled Prowlarr that outlived its launcher and holds the
   assert.ok(!fs.existsSync(path.join(dir, 'prowlarr.db-wal')));
 });
 
+test('a domain reachability gate skips definitively-dead indexers before the Prowlarr test', async (t) => {
+  const { root, data } = install(t);
+  const warnings = [];
+  const probe = (source) => source.id === 'extra'
+    ? Promise.resolve({ ok: false, definitive: true, reason: 'dns' })
+    : Promise.resolve({ ok: true });
+  const initial = fakeProwlarr();
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), initial.request, 1, { log: (m) => warnings.push(m), probe });
+  // The dead domain is never created, the rest behave exactly as before.
+  assert.equal(initial.rows.some((row) => row.name === 'Extra'), false);
+  assert.equal(initial.rows.length, 5);
+  assert.ok(initial.rows.every((row) => row.enable));
+  const state = readJson(path.join(data, 'portable-book-indexers.json'));
+  assert.equal(state.unavailable.extra, true);
+  assert.match(warnings.join(' '), /extra domain is unreachable/);
+  // Recovery: a later launch that can reach the domain seeds it normally.
+  const recovered = fakeProwlarr();
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), recovered.request, 1, { log: () => {}, probe: () => Promise.resolve({ ok: true }) });
+  assert.equal(recovered.rows.some((row) => row.name === 'Extra'), true);
+});
+
+test('a dead but already-enabled indexer is quarantined by the domain probe without a Prowlarr test', async (t) => {
+  const { root } = install(t);
+  const initial = fakeProwlarr();
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), initial.request, 1);
+  const archive = initial.rows.find((row) => row.name === 'Internet Archive');
+  assert.equal(archive.enable, true);
+  const probe = (source) => source.id === 'internetarchive'
+    ? Promise.resolve({ ok: false, definitive: true, reason: 'dns' })
+    : Promise.resolve({ ok: true });
+  const second = fakeProwlarr(initial.rows);
+  const warnings = [];
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), second.request, 1, { log: (m) => warnings.push(m), probe });
+  assert.equal(archive.enable, false);
+  assert.match(warnings.join(' '), /internetarchive domain is unreachable/);
+  // The probe fast-path disabled it without ever calling Prowlarr's indexer/test for that source.
+  assert.equal(second.calls.filter(([route, method]) => route === 'indexer/test' && method === 'POST').length, initial.rows.length - 1);
+});
+
+test('an ambiguous domain probe never quarantines a merely slow source', async (t) => {
+  const { root } = install(t);
+  const initial = fakeProwlarr();
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), initial.request, 1);
+  const archive = initial.rows.find((row) => row.name === 'Internet Archive');
+  // A timeout is ambiguous: the authoritative indexer/test still runs and keeps it enabled.
+  const probe = (source) => source.id === 'internetarchive'
+    ? Promise.resolve({ ok: false, definitive: false, reason: 'unreachable' })
+    : Promise.resolve({ ok: true });
+  const second = fakeProwlarr(initial.rows);
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), second.request, 1, { log: () => {}, probe });
+  assert.equal(archive.enable, true);
+  assert.equal(second.calls.filter(([route, method]) => route === 'indexer/test' && method === 'POST').length, initial.rows.length);
+});
+
 test('recovery reuses a recorded running instance instead of starting a second one', async (t) => {
   const root = scratch(t);
   const dir = path.join(root, 'data', 'prowlarr');
