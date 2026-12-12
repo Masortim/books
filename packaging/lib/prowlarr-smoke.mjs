@@ -6,6 +6,18 @@ const NATIVE_SOURCES = [
   ['NZBIndex', 'newznab'],
 ];
 
+const CAPS_PROTOCOLS = ['torznab', 'newznab'];
+
+/**
+ * Pick protocols whose live Prowlarr indexer test has not yet passed in this smoke run.
+ * Rechecking public providers after each restart/update makes persistence checks depend on
+ * unrelated site uptime; those checkpoints verify the manager and stable source IDs instead.
+ */
+export function protocolsNeedingCapsCheck(sources, verified = new Set()) {
+  return CAPS_PROTOCOLS.filter((protocol) => !verified.has(protocol) &&
+    [...sources.values()].some((source) => source.adapterType === protocol));
+}
+
 export function validateSyncedBookSources(catalog, rows) {
   const expected = new Map([
     ...catalog.map(({ name }) => [name, 'torznab']),

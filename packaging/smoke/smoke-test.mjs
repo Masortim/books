@@ -14,7 +14,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { firewallRuleName, localIPv4Addresses } from '../launcher/launcher.mjs';
-import { validateSyncedBookSources } from '../lib/prowlarr-smoke.mjs';
+import { protocolsNeedingCapsCheck, validateSyncedBookSources } from '../lib/prowlarr-smoke.mjs';
 import { makeCbz, makeEpub, makeFb2, makePdf } from './fixtures.mjs';
 
 const IS_WIN = process.platform === 'win32';
@@ -563,9 +563,11 @@ function imageKind(bytes) {
 const credentials = { username: 'admin', password: 'Sm0ke-Test!Passw0rd' };
 
 // Validate the real processes, not just the presence of an archive or a database row.
-// t=caps goes through BookOrbit's Torznab and Newznab adapters without depending on a public website.
+// One t=caps request per reachable protocol exercises BookOrbit's adapters against live Prowlarr
+// sources. Repeat lifecycle checks verify Prowlarr state without depending on another public-site call.
 let firstProwlarr;
 let verifiedProwlarr;
+const capsVerifiedProtocols = new Set();
 async function checkProwlarr(lock, buildInfo) {
   if (!IS_WIN) return;
   const instance = lock.prowlarr;
@@ -611,16 +613,17 @@ async function checkProwlarr(lock, buildInfo) {
   }
   const test = await api('POST', `${managers}/${manager.id}/test`);
   expect(test.json?.success && test.json.version === status.version && test.json.sourceCount === sources.size, `BookOrbit manager test: HTTP ${test.status}`);
-  const testedProtocols = [];
-  for (const protocol of ['torznab', 'newznab']) {
+  const testedProtocols = protocolsNeedingCapsCheck(sources, capsVerifiedProtocols);
+  for (const protocol of testedProtocols) {
     const source = [...sources.values()].find((item) => item.adapterType === protocol);
-    if (!source) continue; // The live health gate may exclude this protocol in a restricted CI network.
     const caps = await api('POST', `/admin/request-indexers/${source.id}/test`);
     expect(caps.json?.success, `${source.name} caps via BookOrbit: HTTP ${caps.status}`);
-    testedProtocols.push(protocol);
+    capsVerifiedProtocols.add(protocol);
   }
   verifiedProwlarr = { version: status.version, dotnet: status.runtimeVersion, sourceCount: sources.size };
-  return `Prowlarr ${status.version}, .NET ${status.runtimeVersion}, ${url}; ${sources.size}/${expectedCount} live sources; caps checked for ${testedProtocols.join(', ') || 'no reachable protocol'}`;
+  const capsSummary = [...capsVerifiedProtocols].join(', ') || 'no reachable protocol';
+  const priorCapsCheck = !testedProtocols.length && capsVerifiedProtocols.size ? ' (verified earlier in this smoke run)' : '';
+  return `Prowlarr ${status.version}, .NET ${status.runtimeVersion}, ${url}; ${sources.size}/${expectedCount} live sources; caps checked for ${capsSummary}${priorCapsCheck}`;
 }
 
 async function main() {
