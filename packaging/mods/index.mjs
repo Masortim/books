@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { portableBookSourcesMod } from './portable-book-sources.mjs';
 import { portableProwlarrMod } from './portable-prowlarr.mjs';
 import { portableReleaseSearchMod } from './portable-release-search.mjs';
+import { portableSourceStatusMod } from './portable-source-status.mjs';
 import { portableUpdateSourceMod } from './portable-update-source.mjs';
 import { windowsDrivesMod } from './windows-drives.mjs';
 import { windowsPluginPathMod } from './windows-plugin-path.mjs';
@@ -20,7 +21,7 @@ import { windowsPluginPathMod } from './windows-plugin-path.mjs';
 const MODS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export const PORTABLE_MODS = [
-  windowsDrivesMod, portableUpdateSourceMod, windowsPluginPathMod, portableProwlarrMod, portableBookSourcesMod, portableReleaseSearchMod,
+  windowsDrivesMod, portableUpdateSourceMod, windowsPluginPathMod, portableProwlarrMod, portableBookSourcesMod, portableReleaseSearchMod, portableSourceStatusMod,
 ];
 
 export function listModEngineFiles() {
