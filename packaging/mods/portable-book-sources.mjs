@@ -140,7 +140,8 @@ function needsAlternative(row: IndexerItem, managed: ManagedSource): boolean {
 async function probe(
   adapter: PluginIndexerAdapter,
   config: ResolvedIndexerConfig,
-  signal = AbortSignal.timeout(config.adapterType === 'annas-archive' ? ANNA_TEST_MS : TEST_MS),
+  // The plugin's own type, not config.adapterType: that field is the built-in adapter union.
+  signal = AbortSignal.timeout(adapter.plugin.type === 'annas-archive' ? ANNA_TEST_MS : TEST_MS),
 ): Promise<IndexerTestResult> {
   try {
     return await withDeadline(adapter.test(config, signal), signal);
