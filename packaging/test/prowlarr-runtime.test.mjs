@@ -181,6 +181,11 @@ test('first start seeds a local key and one public source; later starts respect 
     assert.equal(body.appProfileId, 9);
     if (method === 'POST') {
       assert.equal(body.enable, false);
+      assert.ok(
+        Array.isArray(body.fields) &&
+          body.fields.some((field) => field.name === 'requestInterval' && field.value === 5),
+        'Internet Archive must be seeded with a request interval to avoid archive.org rate limits',
+      );
       return { ...body, id: 17 };
     }
     assert.equal(body.enable, true);

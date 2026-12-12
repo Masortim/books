@@ -84,6 +84,12 @@ async function api(port, apiKey, route, method = 'GET', body) {
 
 /** Seed once through the public API. Saving disabled, then enabling without a
  * live search keeps initial setup independent of archive.org availability. */
+// archive.org throttles unauthenticated advancedsearch; space the requests out so a burst of
+// BookOrbit searches does not trip its 429 "rate limit exceeded" and fail the whole source.
+// requestInterval is a standard Cardigann indexer setting (seconds between requests); it is not a
+// custom field, so Prowlarr accepts it without modifying the shipped definition.
+const IA_REQUEST_INTERVAL_SECONDS = 5;
+
 export async function seedInternetArchive(root, request, profileId) {
   if (!fs.existsSync(pending(root))) return;
   const indexers = await request('indexer');
@@ -92,7 +98,11 @@ export async function seedInternetArchive(root, request, profileId) {
     item = await request('indexer', 'POST', {
       name: 'Internet Archive', implementation: 'Cardigann', configContract: 'CardigannSettings',
       appProfileId: profileId, priority: 25, enable: false, protocol: 'torrent', privacy: 'public',
-      fields: [{ name: 'definitionFile', value: 'internetarchive' }, { name: 'baseUrl', value: 'https://archive.org/' }],
+      fields: [
+        { name: 'definitionFile', value: 'internetarchive' },
+        { name: 'baseUrl', value: 'https://archive.org/' },
+        { name: 'requestInterval', value: IA_REQUEST_INTERVAL_SECONDS },
+      ],
     });
   }
   if (item && !item.enable) await request(`indexer/${item.id}?forceSave=true`, 'PUT', { ...item, enable: true });
