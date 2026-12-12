@@ -6,6 +6,7 @@ const DIR = 'server/src/modules/book-request/indexers';
 const SERVICE = `${DIR}/indexer-search.service.ts`;
 const SCORING = `${DIR}/release-scoring.ts`;
 const HELPER = `${DIR}/portable-book-title.ts`;
+const PICKER = 'client/src/features/book-requests/components/ReleasePickerPanel.vue';
 
 const TITLE_TS = String.raw`
 import type { ReleaseQuery } from './indexer-adapter';
@@ -113,7 +114,7 @@ it('does not invent a broad fallback for short, single-clause or audio titles', 
 
 export const portableReleaseSearchMod = {
   id: MOD_ID,
-  description: 'Prioritize direct and high-priority book sources and retry long ebook titles without subtitles.',
+  description: 'Bound total search time, prioritize book sources, retry distinctive ebook titles, and make source diagnostics collapsible.',
   apply(srcDir) {
     writeStandaloneFile(srcDir, HELPER, TITLE_TS, { modId: MOD_ID });
     writeStandaloneFile(srcDir, `${DIR}/portable-release-search.test.ts`, TEST_TS, { modId: MOD_ID });
@@ -129,14 +130,66 @@ export const portableReleaseSearchMod = {
       const order = 'if (queue.length > MAX_CONCURRENT_SEARCHES) queue.sort((a, b) => (a.managerPriority ?? 0) - (b.managerPriority ?? 0));';
       next = replaceOnce(next, 'const queue = [...configs];', `const queue = [...configs];\n    ${order}`,
         { modId: MOD_ID, file: SERVICE, marker: order });
-      return replaceOnce(next, /^      if \(releases\.length === 0 && config\.autoExpandCategories\b/m,
+      next = replaceOnce(next, 'const MAX_CONCURRENT_SEARCHES = 3;', 'const MAX_CONCURRENT_SEARCHES = 3;\nconst MAX_TOTAL_SEARCH_MS = 45_000;',
+        { modId: MOD_ID, file: SERVICE, marker: 'const MAX_TOTAL_SEARCH_MS = 45_000;' });
+      const searchLine = '        outcomes.push(await this.searchOne(config, query, config.managerId == null ? undefined : managerDeadlines.get(config.managerId)));';
+      const boundedSearch = `        const configuredDeadline = config.managerId == null ? undefined : managerDeadlines.get(config.managerId);\n        const deadlineAt = Math.min(now + MAX_TOTAL_SEARCH_MS, configuredDeadline ?? Number.POSITIVE_INFINITY);\n        if (deadlineAt <= Date.now()) {\n          outcomes.push({ config, releases: [], failure: 'timeout', error: 'The overall indexer search budget expired' });\n          continue;\n        }\n        outcomes.push(await this.searchOne(config, query, deadlineAt));`;
+      next = replaceOnce(next, searchLine, boundedSearch,
+        { modId: MOD_ID, file: SERVICE, marker: 'The overall indexer search budget expired' });
+      next = replaceOnce(next, /^      if \(releases\.length === 0 && config\.autoExpandCategories\b/m,
         (anchor) => FALLBACK_TS + anchor, { modId: MOD_ID, file: SERVICE, marker: 'const shorter = portableBookTitle(query);' });
+      return next;
+    });
+    editSource(srcDir, PICKER, (source) => {
+      let next = replaceOnce(source,
+        `/**\n * Past a handful of sources the transcript is what pushes the releases off the screen, so the ones\n * with nothing to explain collapse into their total. Failures never collapse: they are the reason\n * the list is worth reading at all.\n */`,
+        `/**\n * Keep long transcripts out of the way until requested; the full source list is still available.\n */`,
+        { modId: MOD_ID, file: PICKER, marker: 'full source list is still available' });
+      next = replaceOnce(next,
+        'const sourcesCondensed = computed(() => !showEachSource.value && cleanSourceRows.value.length > MAX_LISTED_SOURCES)',
+
+        'const sourcesCondensed = computed(() => !showEachSource.value && sourceRows.value.length > MAX_LISTED_SOURCES)',
+        { modId: MOD_ID, file: PICKER, marker: 'sourceRows.value.length > MAX_LISTED_SOURCES' });
+      next = replaceOnce(next,
+        'const listedSourceRows = computed(() => (sourcesCondensed.value ? failedSourceRows.value : sourceRows.value))',
+        'const listedSourceRows = computed(() => (sourcesCondensed.value ? [] : sourceRows.value))',
+        { modId: MOD_ID, file: PICKER, marker: 'sourcesCondensed.value ? [] : sourceRows.value' });
+      next = replaceOnce(next,
+        `<!--\n        Kept visible rather than folded away: this is the only place that separates a source that\n        found nothing from one whose session expired, and those need opposite fixes.\n      -->`,
+        `<!--\n        Summarize long source lists by default; expanded diagnostics remain in a bounded scroll area.\n      -->`,
+        { modId: MOD_ID, file: PICKER, marker: 'Summarize long source lists by default' });
+      next = replaceOnce(next, `<ul v-if="sourceRows.length" class="contents" :aria-label="t('bookRequests.releases.criteria.sources')">`,
+        `<ul v-if="sourceRows.length"\n        id="release-source-results"\n        class="order-2 flex max-h-[30vh] min-w-0 basis-full flex-wrap gap-x-3 gap-y-1 overflow-y-auto @min-[35rem]:basis-auto"\n        :aria-label="t('bookRequests.releases.criteria.sources')">`,
+        { modId: MOD_ID, file: PICKER, marker: 'id="release-source-results"' });
+      next = replaceOnce(next, '@click="showEverySource"', ':aria-expanded="showEachSource" aria-controls="release-source-results" @click="showEverySource"',
+        { modId: MOD_ID, file: PICKER, marker: 'aria-controls="release-source-results"' });
+      next = replaceOnce(next, 'v-if="sourcesCondensed"', 'v-if="sourceRows.length > MAX_LISTED_SOURCES"',
+        { modId: MOD_ID, file: PICKER, marker: 'v-if="sourceRows.length > MAX_LISTED_SOURCES"' });
+      next = replaceOnce(next, '<CircleCheck :size="13" class="flex-none text-success" aria-hidden="true" />',
+        '<TriangleAlert v-if="failedSourceRows.length" :size="13" class="flex-none text-warning" aria-hidden="true" />\n          <CircleCheck v-else :size="13" class="flex-none text-success" aria-hidden="true" />',
+        { modId: MOD_ID, file: PICKER, marker: '<TriangleAlert v-if="failedSourceRows.length"' });
+      next = replaceOnce(next, "{{ t('bookRequests.releases.criteria.sourcesSearched', { count: cleanSourceRows.length }) }}",
+        "{{ t('bookRequests.releases.criteria.sourcesSearched', { count: sourceRows.length }) }}",
+        { modId: MOD_ID, file: PICKER, marker: 'count: sourceRows.length' });
+      next = replaceOnce(next,
+        `<span class="font-semibold text-foreground tabular-nums">\n            {{ t('bookRequests.releases.criteria.sourceReleases', { count: condensedReleaseCount }) }}\n          </span>`,
+        `<span class="font-semibold text-foreground tabular-nums">\n            {{ t('bookRequests.releases.criteria.sourceReleases', { count: condensedReleaseCount }) }}\n          </span>\n          <span v-if="failedSourceRows.length" class="text-warning">{{ failedSourceRows.length }} {{ t('bookRequests.releases.failures.error') }}</span>`,
+        { modId: MOD_ID, file: PICKER, marker: 'releases.failures.error' });
+      next = replaceOnce(next, "{{ t('bookRequests.releases.criteria.showEachSource') }}",
+        "<ChevronUp v-if=\"showEachSource\" :size=\"12\" aria-hidden=\"true\" />{{ t(showEachSource ? 'bookRequests.releases.criteria.closeSearch' : 'bookRequests.releases.criteria.showEachSource') }}",
+        { modId: MOD_ID, file: PICKER, marker: "showEachSource ? 'bookRequests.releases.criteria.closeSearch'" });
+      return replaceOnce(next, 'showEachSource.value = true', 'showEachSource.value = !showEachSource.value',
+        { modId: MOD_ID, file: PICKER, marker: 'showEachSource.value = !showEachSource.value' });
     });
   },
   verify(srcDir) {
     const { text } = readSource(srcDir, SERVICE);
+    const picker = readSource(srcDir, PICKER).text;
     if (!text.includes('const shorter = portableBookTitle(query);') || !text.includes('a.managerPriority ?? 0') ||
-        !readSource(srcDir, HELPER).text.includes('export function portableBookTitle')) {
+        !text.includes('MAX_TOTAL_SEARCH_MS = 45_000') || !text.includes('overall indexer search budget expired') ||
+        !readSource(srcDir, HELPER).text.includes('export function portableBookTitle') ||
+        !picker.includes('max-h-[30vh]') || !picker.includes("showEachSource ? 'bookRequests.releases.criteria.closeSearch'") ||
+        !picker.includes('sourcesCondensed.value ? [] : sourceRows.value')) {
       throw new Error(`[mod:${MOD_ID}] Portable release search is missing`);
     }
   },
