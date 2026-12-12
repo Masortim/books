@@ -197,7 +197,7 @@ function tcpListening(port) {
   });
 }
 
-export async function startProwlarr({ root, port, logFile, log = () => {}, onSpawn, cancelled = () => false, recorded, bookIndexers = 'all' } = {}) {
+export async function startProwlarr({ root, port, logFile, log = () => {}, onSpawn, cancelled = () => false, recorded, bookIndexers = 'core' } = {}) {
   const apiKey = prepareProwlarrData(root, port);
   let plan;
   try {
