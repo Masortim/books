@@ -12,36 +12,117 @@ const messages = {
     testPassed: 'Test passed',
     zlibrarySetup: 'To search, select Set up and enter a trusted HTTPS API address and your account’s session ID.',
     annaChallenge: 'Anna’s Archive returned a DDoS-Guard check instead of results. Direct searches are temporarily paused.',
+    annaFlareSolverr: 'Without FlareSolverr this check cannot be passed: if you run one, set its URL in this source’s settings.',
     annaFallback: 'When Anna’s Archive is unavailable, this plugin searches Library Genesis.',
+    annaFallbackFailed: 'The Library Genesis fallback failed too: {detail}',
     annaOptIn: 'You can enable “Search Library Genesis when blocked” in this source’s settings.',
-    libgenTimeout: 'Library Genesis did not answer in time. A full book search can take longer than the connection test.',
+    libgenTimeout: 'Library Genesis did not answer in time. A full book search can take longer than the connection test, and the next launch checks its other mirrors.',
+    mirrorTimeout: 'timed out',
+    mirrorUnreachable: 'connection failed',
+    mirrorRateLimited: 'rate limited',
   },
   ru: {
     testPassed: 'Тест пройден',
     zlibrarySetup: 'Для поиска нажмите «Настроить» и укажите доверенный HTTPS-адрес API и ID сессии своего аккаунта.',
     annaChallenge: 'Вместо результатов Anna’s Archive показал проверку DDoS-Guard. Прямой поиск временно приостановлен.',
+    annaFlareSolverr: 'Без FlareSolverr эту проверку не пройти: если он у вас запущен, укажите его адрес в настройках источника.',
     annaFallback: 'Если Anna’s Archive недоступен, плагин ищет в Library Genesis.',
+    annaFallbackFailed: 'Резервный поиск в Library Genesis тоже не удался: {detail}',
     annaOptIn: 'В настройках источника можно включить «Искать в Library Genesis при блокировке».',
-    libgenTimeout: 'Library Genesis не ответил вовремя. Поиск книги может занять больше времени, чем проверка подключения.',
+    libgenTimeout: 'Library Genesis не ответил вовремя. Поиск книги может занять больше времени, чем проверка подключения; при следующем запуске сборка проверит другие зеркала.',
+    mirrorTimeout: 'тайм-аут',
+    mirrorUnreachable: 'ошибка соединения',
+    mirrorRateLimited: 'ограничение частоты',
   },
 };
 
 const DIAGNOSTICS = `const annaFallback = computed(() => props.indexer.adapterType === 'annas-archive' && props.indexer.settings.libgenFallback === true)
+// A source configured with its own FlareSolverr has no use for the advice to configure one.
+const annaSolver = computed(() => {
+  const url = props.indexer.adapterType === 'annas-archive' ? props.indexer.settings.flareSolverrUrl : null
+  return typeof url === 'string' && url.trim() !== ''
+})
 
-// Only collapse the known challenge and its cooldown echo. Preserve other errors, including a
-// second reason from the alternate catalogue, so a failed fallback is not mistaken for success.
-function sourceError(message: string | null) {
-  const { adapterType, name } = props.indexer
-  if (
-    adapterType === 'annas-archive' &&
-    message?.includes('answered with a DDoS-Guard check') &&
-    !message.includes('Library Genesis also failed')
-  ) {
-    const blocked = t('settings.system.requests.indexers.portable.annaChallenge')
-    return annaFallback.value ? blocked : blocked + ' ' + t('settings.system.requests.indexers.portable.annaOptIn')
+function portableMessage(key: string, values?: Record<string, unknown>) {
+  return t('settings.system.requests.indexers.portable.' + key, values ?? {})
+}
+
+const MIRROR_TIMED_OUT = /aborted due to timeout|did not answer in time|timed out|timeout/i
+
+// The same sentence twice: "502 Bad Gateway 502 Bad Gateway nginx". Collapsed by comparing runs of
+// words rather than a backreference regular expression, which a portable mod's template string
+// cannot carry.
+function withoutRepeats(value: string) {
+  const words = value.split(' ')
+  const kept: string[] = []
+  let index = 0
+  while (index < words.length) {
+    let skipped = false
+    for (let size = 3; size >= 1 && !skipped; size -= 1) {
+      if (kept.length < size || index + size > words.length) continue
+      const previous = kept.slice(kept.length - size).join(' ').toLowerCase()
+      const next = words.slice(index, index + size).join(' ').toLowerCase()
+      if (previous === next) {
+        index += size
+        skipped = true
+      }
+    }
+    if (!skipped) {
+      kept.push(words[index])
+      index += 1
+    }
   }
-  if (adapterType === 'libgen' && message === name + ' did not answer in time') return t('settings.system.requests.indexers.portable.libgenTimeout')
-  return message
+  return kept.join(' ')
+}
+
+// The bundled plugins name every mirror they tried, so one failure reads as "Anna's Archive:
+// libgen.bz: Anna's Archive: libgen.bz answered 502: 502 Bad Gateway 502 Bad Gateway nginx". The
+// detail is worth keeping; the repetition and the raw HTTP wording are not.
+function mirrorFailure(part: string) {
+  const match = /^([^\\s:]+): ([\\s\\S]*)$/.exec(part)
+  const host = match?.[1] ?? ''
+  let reason = (match ? match[2] : part).trim()
+  // A plugin failure names the source again before the mirror it was asked through.
+  const colon = reason.indexOf(': ')
+  if (host && colon > 0 && reason.slice(colon + 2).toLowerCase().startsWith(host.toLowerCase() + ' ')) {
+    reason = reason.slice(colon + 2)
+  }
+  if (host && reason.toLowerCase().startsWith(host.toLowerCase() + ' ')) reason = reason.slice(host.length + 1)
+  let said: string
+  if (MIRROR_TIMED_OUT.test(reason)) said = portableMessage('mirrorTimeout')
+  else if (/^fetch failed$/i.test(reason)) said = portableMessage('mirrorUnreachable')
+  else if (/rate limit/i.test(reason)) said = portableMessage('mirrorRateLimited')
+  else said = reason.replace(/^[\\s\\S]*?answered (\\d{3})(?:: )?/i, '$1 ').trim()
+  // "502 502 Bad Gateway" only appears once the status code is lifted out of the body it repeats.
+  said = withoutRepeats(said)
+  return host ? host + ': ' + said : said
+}
+
+function tidyFailures(detail: string) {
+  return detail
+    .split(props.indexer.name + ': ').join('')
+    .split(';')
+    .map((part) => mirrorFailure(part.trim()))
+    .filter((part) => part !== '')
+    .join('; ')
+}
+
+// Only the known challenge and its cooldown echo are collapsed. A failed fallback is kept, because
+// a paused direct search that recovers elsewhere is not the same fact as a source answering nothing.
+function sourceError(message: string | null) {
+  if (!message) return null
+  const { adapterType } = props.indexer
+  const catalogue = adapterType === 'libgen' || adapterType === 'annas-archive'
+  if (adapterType === 'annas-archive' && /DDoS-Guard/i.test(message)) {
+    const fallback = /Library Genesis also failed: ([\\s\\S]*)$/.exec(message)?.[1]
+    let said = portableMessage('annaChallenge')
+    if (!annaFallback.value) said += ' ' + portableMessage('annaOptIn')
+    else if (!annaSolver.value) said += ' ' + portableMessage('annaFlareSolverr')
+    return fallback && annaFallback.value ? said + ' ' + portableMessage('annaFallbackFailed', { detail: tidyFailures(fallback) }) : said
+  }
+  if (adapterType === 'libgen' && MIRROR_TIMED_OUT.test(message)) return portableMessage('libgenTimeout')
+  // Only the two direct catalogues report one line per mirror; a tracker's own wording is kept.
+  return catalogue && message.includes('; ') ? tidyFailures(message) : message
 }
 
 const testError = computed(() => failing.value ? sourceError(props.indexer.lastErrorMessage) : null)
@@ -131,13 +212,31 @@ describe('portable source status', () => {
     expect(text.match(/Anna’s Archive returned a DDoS-Guard check instead of results/g)).toHaveLength(1)
   })
 
-  it('preserves a second error when both Anna and Library Genesis fail', async () => {
-    await setI18nLocale('en')
-    const error = CHALLENGE + ' (not asked again for a few minutes); Library Genesis also failed: Library Genesis did not answer in time'
+  it('keeps a failed fallback next to the challenge, translated and without the repeated source name', async () => {
+    await setI18nLocale('ru')
+    const error = CHALLENGE + ' (not asked again for a few minutes); Library Genesis also failed: libgen.vg: The operation was aborted due to timeout; '
+      + "libgen.bz: Anna's Archive: libgen.bz answered 502: 502 Bad Gateway 502 Bad Gateway nginx"
     const wrapper = render(source({ lastSearchError: error }))
+    const text = wrapper.text()
 
-    expect(wrapper.text()).toContain(error)
-    expect(wrapper.text()).toContain('When Anna’s Archive is unavailable, this plugin searches Library Genesis.')
+    expect(text).toContain('Резервный поиск в Library Genesis тоже не удался: libgen.vg: тайм-аут; libgen.bz: 502 Bad Gateway nginx')
+    expect(text).toContain('Вместо результатов Anna’s Archive показал проверку DDoS-Guard.')
+    expect(text).not.toContain('Library Genesis also failed')
+    expect(text).not.toContain('502 Bad Gateway 502 Bad Gateway')
+    expect(text).not.toContain("Anna's Archive: libgen.bz")
+    expect(text).toContain('Без FlareSolverr эту проверку не пройти')
+  })
+
+  it('stops advising FlareSolverr once the source has one configured', async () => {
+    await setI18nLocale('en')
+    const wrapper = render(source({
+      settings: { libgenFallback: true, flareSolverrUrl: 'http://192.168.0.10:8191' },
+      lastSearchError: CHALLENGE,
+      lastErrorMessage: CHALLENGE,
+    }))
+
+    expect(wrapper.text()).toContain('Anna’s Archive returned a DDoS-Guard check instead of results.')
+    expect(wrapper.text()).not.toContain('Without FlareSolverr this check cannot be passed')
   })
 
   it('localizes a real Library Genesis timeout in Russian and keeps the search streak visible', async () => {
@@ -153,8 +252,25 @@ describe('portable source status', () => {
 
     expect(text).toContain('Тест пройден')
     expect(text).toContain('Неудачных поисков подряд: 8')
-    expect(text).toContain('Library Genesis не ответил вовремя. Поиск книги может занять больше времени, чем проверка подключения.')
+    expect(text).toContain('Library Genesis не ответил вовремя. Поиск книги может занять больше времени, чем проверка подключения; при следующем запуске сборка проверит другие зеркала.')
     expect(text).not.toContain('Library Genesis did not answer in time')
+  })
+
+  it('translates the request ceiling’s own timeout wording on a Library Genesis source', async () => {
+    await setI18nLocale('ru')
+    const wrapper = render(source({
+      name: 'Library Genesis',
+      adapterType: 'libgen',
+      baseUrl: 'https://libgen.vg',
+      settings: {},
+      lastTestOk: false,
+      lastErrorMessage: 'The operation was aborted due to timeout',
+      lastSearchError: 'Library Genesis did not answer in time',
+    }))
+    const text = wrapper.text()
+
+    expect(text).not.toContain('The operation was aborted due to timeout')
+    expect(text.match(/Library Genesis не ответил вовремя/g)).toHaveLength(1)
   })
 })
 `;
