@@ -10,13 +10,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { portableProwlarrMod } from './portable-prowlarr.mjs';
 import { portableUpdateSourceMod } from './portable-update-source.mjs';
 import { windowsDrivesMod } from './windows-drives.mjs';
 import { windowsPluginPathMod } from './windows-plugin-path.mjs';
 
 const MODS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
-export const PORTABLE_MODS = [windowsDrivesMod, portableUpdateSourceMod, windowsPluginPathMod];
+export const PORTABLE_MODS = [windowsDrivesMod, portableUpdateSourceMod, windowsPluginPathMod, portableProwlarrMod];
 
 export function listModEngineFiles() {
   return fs

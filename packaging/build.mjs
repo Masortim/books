@@ -43,7 +43,7 @@ function parseArguments(argv) {
 /** A fingerprint of everything that decides what the app and runtime folders contain. */
 async function inputFingerprint(sources) {
   const parts = [JSON.stringify(sources), process.platform];
-  for (const file of ['build.mjs', 'lib/app.mjs', 'lib/plugins.mjs', 'lib/runtime.mjs', 'lib/util.mjs', 'lib/pe.mjs']) {
+  for (const file of ['build.mjs', 'lib/app.mjs', 'lib/plugins.mjs', 'lib/runtime.mjs', 'lib/prowlarr.mjs', 'lib/util.mjs', 'lib/pe.mjs']) {
     parts.push(await hashFile(path.join(PACKAGING, file)));
   }
   // The mods and any patches change the built application, so they are part of the fingerprint too.

@@ -42,6 +42,7 @@ const RUSSIAN_TITLES = {
   'web interface is served': 'Веб-интерфейс открывается',
   'health endpoint reports the database as up': 'Сервер сообщает, что база данных работает',
   'administrator setup requires the setup token': 'Учётную запись администратора нельзя создать без кода установки',
+  'bundled Prowlarr runs on private .NET and syncs Internet Archive': 'Встроенный Prowlarr работает на комплектном .NET, BookOrbit видит и проверяет Internet Archive',
   'reported version matches the build': 'Версия в программе совпадает с версией сборки',
   'folder picker can browse to the book folder': 'В выборе папки видны диск и папка с книгами',
   'folder picker lists every local drive and browses another drive': 'В выборе папки видны все диски компьютера, открывается другой диск',
@@ -357,6 +358,7 @@ async function postgresRunning() {
 
 async function stopWithCommand() {
   const p = paths();
+  const indexer = readLock()?.prowlarr;
   const result = await run(p.node, [p.launcher, '--stop'], { cwd: root, env: launcherEnv(), timeoutMs: 180000 });
   expect(result.code === 0, `--stop exited with ${result.code}: ${result.output.slice(-800)}`);
   if (launcher) {
@@ -365,6 +367,7 @@ async function stopWithCommand() {
   }
   expect(!fs.existsSync(p.lock), 'the lock file was not removed');
   expect(!(await postgresRunning()), 'PostgreSQL is still running after --stop');
+  expect(!indexer || !isAlive(indexer.pid), 'Prowlarr is still running after --stop');
   return result.output.trim().split(/\r?\n/).pop();
 }
 
@@ -428,12 +431,12 @@ function databasePid() {
   }
 }
 const describeState = (lock) =>
-  `lock file ${fs.existsSync(paths().lock) ? 'still there' : 'gone'}, launcher ${isAlive(lock.pid) ? 'alive' : 'gone'}, server ${lock.serverPid && isAlive(lock.serverPid) ? 'alive' : 'gone'}, database ${databasePid() ? 'running' : 'stopped'}`;
+  `lock file ${fs.existsSync(paths().lock) ? 'still there' : 'gone'}, launcher ${isAlive(lock.pid) ? 'alive' : 'gone'}, server ${lock.serverPid && isAlive(lock.serverPid) ? 'alive' : 'gone'}, Prowlarr ${lock.prowlarr && isAlive(lock.prowlarr.pid) ? 'alive' : 'gone'}, database ${databasePid() ? 'running' : 'stopped'}`;
 
 /** Waits until launcher, server and database are gone; returns the seconds it took, or null. */
 async function waitUntilStopped(lock, timeoutMs = 60000) {
   const begin = Date.now();
-  while (fs.existsSync(paths().lock) || isAlive(lock.pid) || (lock.serverPid && isAlive(lock.serverPid)) || databasePid()) {
+  while (fs.existsSync(paths().lock) || isAlive(lock.pid) || (lock.serverPid && isAlive(lock.serverPid)) || (lock.prowlarr && isAlive(lock.prowlarr.pid)) || databasePid()) {
     if (Date.now() - begin > timeoutMs) return null;
     await sleep(500);
   }
@@ -556,6 +559,55 @@ function imageKind(bytes) {
 
 const credentials = { username: 'admin', password: 'Sm0ke-Test!Passw0rd' };
 
+// Validate the real processes, not just the presence of an archive or a database row.
+// t=caps goes through BookOrbit's Torznab adapter without depending on a public website.
+let firstProwlarr;
+async function checkProwlarr(lock, buildInfo) {
+  if (!IS_WIN) return;
+  const instance = lock.prowlarr;
+  expect(instance && isAlive(instance.pid), 'no running Prowlarr.Console child; see data/logs/prowlarr.log');
+  const url = `http://127.0.0.1:${instance.port}`;
+  const config = fs.readFileSync(path.join(root, 'data', 'prowlarr', 'config.xml'), 'utf8');
+  const key = /<ApiKey>([a-f0-9]{32})<\/ApiKey>/i.exec(config)?.[1];
+  expect(key && !JSON.stringify(lock).includes(key) && !launcher.output.includes(key), 'missing or exposed Prowlarr API key');
+  const response = await fetch(`${url}/api/v1/system/status`, { headers: { 'X-Api-Key': key }, signal: AbortSignal.timeout(10000) });
+  expect(response.ok, `Prowlarr status: HTTP ${response.status}`);
+  const status = await response.json();
+  const version = (name) => buildInfo.components.find((entry) => entry.name === name)?.version;
+  expect(status.version === version('Prowlarr') && status.runtimeVersion === version('.NET Runtime'),
+    `unexpected Prowlarr ${status.version}, .NET ${status.runtimeVersion}`);
+  expect(status.packageUpdateMechanism === 'external', 'Prowlarr would update outside the portable updater');
+  const ui = await fetch(`${url}/`, { signal: AbortSignal.timeout(10000), redirect: 'manual' });
+  expect(ui.ok && /<html/i.test(await ui.text()) && status.authentication !== 'none', `Prowlarr UI needs setup (HTTP ${ui.status})`);
+  if (!firstProwlarr) {
+    const core = path.join(root, 'runtime', 'dotnet', 'shared', 'Microsoft.NETCore.App', status.runtimeVersion, 'coreclr.dll');
+    const module = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      'if ((Get-Process -Id $env:BO_PID).Modules.FileName -notcontains $env:BO_CORE) { exit 1 }'],
+      { env: { ...process.env, BO_PID: String(instance.pid), BO_CORE: core }, timeoutMs: 30000 });
+    expect(module.code === 0, 'Prowlarr is not using the private CoreCLR');
+  }
+  const managers = '/admin/request-indexer-managers';
+  const list = await api('GET', managers);
+  expect(list.status === 200 && list.json?.encryptionConfigured && !list.text.includes(key), `Prowlarr credentials not secured (HTTP ${list.status})`);
+  const rows = list.json.managers.filter((row) => row.type === 'prowlarr');
+  const manager = rows[0];
+  expect(rows.length === 1 && manager.enabled && manager.hasCredential && manager.baseUrl === url && manager.allowPrivateAddress,
+    `expected one working manager pointing at ${url}, got ${rows.length}`);
+  expect(manager.lastSyncOk, `automatic Prowlarr sync failed: ${manager.lastSyncError}`);
+  const source = manager.sources.find((item) => item.name === 'Internet Archive');
+  expect(manager.sources.length === 1 && source?.available && source.enabled && source.adapterType === 'torznab', 'Internet Archive not imported and enabled');
+  if (firstProwlarr) {
+    expect(firstProwlarr.key === key && firstProwlarr.manager === manager.id && firstProwlarr.source === source.id, 'Prowlarr key, manager or source was replaced');
+  } else {
+    firstProwlarr = { key, manager: manager.id, source: source.id };
+  }
+  const test = await api('POST', `${managers}/${manager.id}/test`);
+  expect(test.json?.success && test.json.version === status.version && test.json.sourceCount === 1, `BookOrbit manager test: HTTP ${test.status}`);
+  const caps = await api('POST', `/admin/request-indexers/${source.id}/test`);
+  expect(caps.json?.success, `Torznab caps via BookOrbit: HTTP ${caps.status}`);
+  return `Prowlarr ${status.version}, .NET ${status.runtimeVersion}, ${url}; manager test and Torznab caps OK`;
+}
+
 async function main() {
   note(`platform ${process.platform} ${os.release()}, node ${process.version}`);
   await installBundle();
@@ -620,6 +672,8 @@ async function main() {
     return 'wrong token rejected, account created';
   });
   if (!token) throw new Error('setup failed; the remaining checks cannot run');
+
+  if (IS_WIN) await check('bundled Prowlarr runs on private .NET and syncs Internet Archive', () => checkProwlarr(first.lock, buildInfo));
 
   await check('prebundled open indexers load and expose their signed update channels', async () => {
     const bundled = buildInfo.openPlugins?.plugins ?? [];
@@ -927,6 +981,7 @@ async function main() {
     expect(status.json?.needsSetup === false, 'setup is requested again');
     expect(!launcher.output.includes(fixtures.setupToken), 'the setup token is shown although setup is complete');
     await login(credentials);
+    await checkProwlarr(second.lock, buildInfo);
     const again = await listBooks(libraryId);
     expect(again.length === books.length, `${again.length} books after restart, ${books.length} before`);
     const cover = await fetchBytes(`/books/${byTitle(fixtures.epubRu.title).id}/cover`);
@@ -936,6 +991,7 @@ async function main() {
 
   // ---- the launcher is killed -------------------------------------------------------------------
   await check('killed launcher: nothing is left running', async () => {
+    const indexer = readLock()?.prowlarr;
     launcher.child.kill('SIGKILL');
     await waitForExit(launcher, 10000);
     const begin = Date.now();
@@ -948,8 +1004,9 @@ async function main() {
       } catch {
         serverGone = true;
       }
-      if (lockGone && pidGone && serverGone) break;
-      expect(Date.now() - begin < 90000, `still running after 90 s (lock gone: ${lockGone}, database stopped: ${pidGone}, server stopped: ${serverGone})`);
+      const prowlarrGone = !indexer || !isAlive(indexer.pid);
+      if (lockGone && pidGone && serverGone && prowlarrGone) break;
+      expect(Date.now() - begin < 90000, `still running after 90 s (lock gone: ${lockGone}, database stopped: ${pidGone}, server stopped: ${serverGone}, Prowlarr stopped: ${prowlarrGone})`);
       await sleep(1000);
     }
     return `server and database were stopped by the watchdog after ${Math.round((Date.now() - begin) / 1000)} s`;
@@ -1018,6 +1075,9 @@ async function main() {
       if (IS_WIN) {
         // Listening on every interface, not just on the loopback one.
         const netstat = await run('netstat', ['-ano', '-p', 'TCP'], { timeoutMs: 30000 });
+        const local = fourth.lock.prowlarr;
+        expect(local && netstat.output.includes(`127.0.0.1:${local.port} `) && !netstat.output.includes(`0.0.0.0:${local.port} `),
+          'Prowlarr must remain loopback-only when BookOrbit is exposed on the LAN');
         const wildcard = new RegExp(`TCP\\s+0\\.0\\.0\\.0:${port}\\s+\\S+\\s+LISTENING`);
         expect(netstat.code === 0 && wildcard.test(netstat.output), `0.0.0.0:${port} is not LISTENING (netstat exit ${netstat.code})`);
         // The launcher maintained its firewall rule for that port. A machine whose firewall
@@ -1215,6 +1275,7 @@ async function main() {
         const afterUpdate = await startLauncher();
         base = afterUpdate.lock.localUrl;
         await login(credentials);
+        await checkProwlarr(afterUpdate.lock, buildInfo);
         expect(fs.readFileSync(pluginFile, 'utf8').includes(preservedPluginMarker), 'portable self-update overwrote an updated plugin entrypoint');
         const seedState = JSON.parse(fs.readFileSync(path.join(root, 'data', 'app', 'portable-plugin-seed.json'), 'utf8'));
         expect(seedState.plugins?.[pluginToPreserve.type]?.status === 'preserved', 'portable self-update did not mark the user-updated plugin as preserved');
@@ -1264,6 +1325,7 @@ async function main() {
     const fourth = await startLauncher();
     base = fourth.lock.localUrl;
     await login(credentials);
+    await checkProwlarr(fourth.lock, buildInfo);
     const again = await listBooks(libraryId);
     expect(again.length === books.length, `${again.length} books, expected ${books.length}`);
     const cover = await fetchBytes(`/books/${byTitle(fixtures.fb2.title).id}/cover`);
@@ -1314,6 +1376,7 @@ async function main() {
     expect(backup.code === 0 && fs.existsSync(dump) && fs.statSync(dump).size > 10000, `backup: exit ${backup.code} ${backup.output.slice(-400)}`);
 
     // Kill the launcher: the watchdog has to stop the database and remove the alias.
+    const indexer = readLock()?.prowlarr;
     launcher.child.kill('SIGKILL');
     await waitForExit(launcher, 10000);
     const begin = Date.now();

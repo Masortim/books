@@ -28,7 +28,7 @@ export async function assembleBundle(ctx, state) {
   copyDir(ctx.paths.app, path.join(dir, 'app'), (from) => !['.complete', '.portable-app.json'].includes(path.basename(from)));
   if (hasRuntime) {
     log('copying the runtime');
-    for (const name of ['node', 'pgsql', 'tools']) copyDir(path.join(ctx.paths.runtime, name), path.join(dir, 'runtime', name));
+    for (const name of ['node', 'pgsql', 'tools', 'prowlarr', 'dotnet']) copyDir(path.join(ctx.paths.runtime, name), path.join(dir, 'runtime', name));
     copyDir(path.join(ctx.paths.runtime, 'licenses'), path.join(dir, 'licenses'));
   }
   // Keep a copy beside the other third-party licence texts; the application also carries its
@@ -39,7 +39,7 @@ export async function assembleBundle(ctx, state) {
 
   const launcherSource = path.join(ctx.packaging, 'launcher');
   const launcherTarget = mkdirp(path.join(dir, 'runtime', 'launcher'));
-  for (const name of ['launcher.mjs', 'server-preload.cjs']) fs.copyFileSync(path.join(launcherSource, name), path.join(launcherTarget, name));
+  for (const name of ['launcher.mjs', 'prowlarr.mjs', 'server-preload.cjs']) fs.copyFileSync(path.join(launcherSource, name), path.join(launcherTarget, name));
   for (const name of ['Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'Update-BookOrbit.cmd']) {
     // Batch files need CRLF line endings whatever the checkout produced.
     const text = fs.readFileSync(path.join(launcherSource, name), 'utf8').replace(/\r?\n/g, '\r\n');
@@ -175,6 +175,24 @@ export async function verifyBundle(ctx, bundle) {
     }
   }
   if (bundle.hasRuntime) {
+    const { prowlarr, dotnet, internetArchive } = ctx.sources;
+    const component = (name) => bundle.info.components?.find((item) => item.name === name);
+    if (component('Prowlarr')?.version !== prowlarr.version || component('Prowlarr')?.sha256 !== prowlarr.sha256 ||
+        component('.NET Runtime')?.version !== dotnet.version || component('.NET Runtime')?.sha512 !== dotnet.runtime.sha512 ||
+        component('ASP.NET Core Runtime')?.version !== dotnet.version || component('ASP.NET Core Runtime')?.sha512 !== dotnet.aspnetcore.sha512) {
+      problems.push('Prowlarr or .NET runtime metadata differs from sources.json');
+    }
+    required.push('runtime/launcher/prowlarr.mjs', 'runtime/prowlarr/package_info', 'runtime/prowlarr/internetarchive.yml',
+      'runtime/prowlarr/bin/Prowlarr.Console.exe', 'runtime/prowlarr/bin/Prowlarr.Console.dll', 'runtime/prowlarr/bin/Prowlarr.Console.deps.json',
+      'runtime/prowlarr/bin/Prowlarr.Console.runtimeconfig.json', 'runtime/prowlarr/bin/Prowlarr.Windows.dll', 'runtime/prowlarr/bin/UI/index.html',
+      'runtime/dotnet/dotnet.exe', `runtime/dotnet/host/fxr/${dotnet.version}/hostfxr.dll`,
+      `runtime/dotnet/shared/Microsoft.NETCore.App/${dotnet.version}/coreclr.dll`,
+      `runtime/dotnet/shared/Microsoft.AspNetCore.App/${dotnet.version}/Microsoft.AspNetCore.dll`,
+      'licenses/prowlarr/LICENSE', 'licenses/dotnet/runtime/LICENSE.txt', 'licenses/dotnet/runtime/ThirdPartyNotices.txt', 'licenses/jackett/LICENSE');
+    for (const [rel, expected] of [['runtime/prowlarr/internetarchive.yml', internetArchive.sha256], ['licenses/jackett/LICENSE', internetArchive.licenseSha256]]) {
+      const file = path.join(dir, rel);
+      if (fs.existsSync(file) && await hashFile(file) !== expected) problems.push(`checksum mismatch for ${rel}`);
+    }
     required.push('runtime/node/node.exe', 'runtime/tools/ffmpeg/bin/ffmpeg.exe', 'runtime/tools/ffmpeg/bin/ffprobe.exe', 'runtime/tools/poppler/bin/pdftoppm.exe',
       'runtime/tools/poppler/bin/pdfinfo.exe', 'runtime/pgsql/lib/vector.dll', 'runtime/pgsql/share/extension/vector.control',
       'runtime/pgsql/share/timezone', 'runtime/pgsql/share/tsearch_data/unaccent.rules');
@@ -197,7 +215,7 @@ export async function verifyBundle(ctx, bundle) {
       continue;
     }
     if (!pe) continue;
-    if (!pe.is64) problems.push(`not a 64-bit program: ${entry.rel}`);
+    if (!pe.is64 && !pe.anyCpu) problems.push(`not a 64-bit program: ${entry.rel}`);
     const dirs = searchDirectories(dir, path.dirname(entry.full));
     const check = (name, delayed) => {
       importCount++;
@@ -226,6 +244,7 @@ export async function verifyBundle(ctx, bundle) {
   if (IS_WIN && bundle.hasRuntime) {
     const probes = [
       ['node', 'runtime/node/node.exe', ['--version']],
+      ['dotnet', 'runtime/dotnet/dotnet.exe', ['--list-runtimes']],
       ['postgres', 'runtime/pgsql/bin/postgres.exe', ['--version']],
       ['pg_ctl', 'runtime/pgsql/bin/pg_ctl.exe', ['--version']],
       ['psql', 'runtime/pgsql/bin/psql.exe', ['--version']],
@@ -245,6 +264,14 @@ export async function verifyBundle(ctx, bundle) {
       const run = await sh(exe, args, { env, logName: 'verify', allowFail: true, quiet: true, timeoutMs: 60000 });
       const firstLine = run.output.split(/\r?\n/).find((line) => line.trim()) ?? '';
       versions[name] = firstLine.trim().slice(0, 160);
+      if (name === 'dotnet') {
+        for (const framework of ['Microsoft.NETCore.App', 'Microsoft.AspNetCore.App']) {
+          const expected = `${framework} ${ctx.sources.dotnet.version} [`;
+          if (run.code !== 0 || !run.output.split(/\r?\n/).some((line) => line.startsWith(expected))) {
+            problems.push(`The private host cannot load ${framework} ${ctx.sources.dotnet.version}: ${run.output.trim()}`);
+          }
+        }
+      }
       // 0xC0000135 and friends: the loader could not start the program.
       if (run.code < 0 || run.code >= 0xc0000000) problems.push(`${rel} does not start (exit code ${run.code >>> 0 === run.code ? `0x${run.code.toString(16)}` : run.code}): ${firstLine}`);
     }

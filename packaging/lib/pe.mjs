@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 
 /**
- * Returns { machine, is64, imports, delayImports } with DLL names as written in the file,
+ * Returns { machine, is64, anyCpu, imports, delayImports } with DLL names as written in the file,
  * or null when the file is not a PE image.
  */
 export function readPeImports(file) {
@@ -80,9 +80,18 @@ export function readPeImports(file) {
       return names;
     };
 
+    // A pure IL AnyCPU assembly has an i386 PE32 header even when loaded by
+    // x64 CoreCLR. Never exempt native, mixed-mode or 32BITREQUIRED images.
+    const cli = directory(14); // IMAGE_COR20_HEADER
+    const cliOffset = cli.size >= 20 ? toOffset(cli.rva) : -1;
+    const corHeader = cliOffset < 0 ? null : read(cliOffset, 20);
+    const flags = corHeader?.length === 20 ? corHeader.readUInt32LE(16) : 0;
+    const anyCpu = machine === 0x14c && !is64 && (flags & 3) === 1;
+
     return {
       machine,
       is64,
+      anyCpu,
       imports: collect(directory(1), 20, 12), // IMAGE_IMPORT_DESCRIPTOR.Name
       delayImports: collect(directory(13), 32, 4), // ImgDelayDescr.rvaDLLName
     };
