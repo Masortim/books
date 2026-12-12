@@ -10,6 +10,8 @@ export function renderReadme(info) {
   const versions = [
     component('Node.js') && `Node.js ${component('Node.js')}`,
     component('PostgreSQL') && `PostgreSQL ${component('PostgreSQL')}`,
+    component('Prowlarr') && `Prowlarr ${component('Prowlarr')}`,
+    component('.NET Runtime') && `.NET и ASP.NET Core ${component('.NET Runtime')}`,
     component('pgvector') && `pgvector ${component('pgvector')}`,
     component('FFmpeg') && 'FFmpeg',
     component('Poppler') && 'Poppler',
@@ -17,27 +19,36 @@ export function renderReadme(info) {
   ].filter(Boolean);
   const pluginNames = (info.openPlugins?.plugins ?? []).map((plugin) => plugin.label).filter(Boolean).join(' и ');
   const pluginNamesEnglish = (info.openPlugins?.plugins ?? []).map((plugin) => plugin.label).filter(Boolean).join(', ');
-  const prowlarrSection = `
-${rule('=')}
-ПОДКЛЮЧЕНИЕ PROWLARR (через протокол Torznab)
-${rule('=')}
-BookOrbit поддерживает Prowlarr нативно через протокол Torznab: Prowlarr выступает
-менеджером индексаторов и сам синхронизирует свои трекеры (торренты, usenet) в BookOrbit.
-Чтобы подключить Prowlarr, задайте в файле настроек config.env две переменные и перезапустите
-BookOrbit:
+  const prowlarrSection = component('Prowlarr') ? `
 
+ВСТРОЕННЫЙ PROWLARR
+${rule('-')}
+Prowlarr запускается и останавливается вместе с BookOrbit. Устанавливать .NET,
+вводить URL или копировать ключ API не нужно. При первом запуске BookOrbit
+подключает менеджер Prowlarr и источник Internet Archive (Torznab). Поиск
+требует доступа в интернет. Prowlarr не заменяет торрент-клиент.
+
+Адрес Prowlarr виден в окне запуска и по команде Start-BookOrbit.cmd --status.
+Обычно это http://127.0.0.1:9696, при занятом порте выбирается свободный.
+Интерфейс без пароля доступен только на этом компьютере, даже при сетевом
+доступе к BookOrbit. Запускайте программу от обычного пользователя Windows.
+В этом интерфейсе можно добавлять свои индексаторы. BookOrbit синхронизирует
+их при запуске и каждые пять минут. Удалённые настройки не сбрасываются.
+
+Не передавайте посторонним файлы data\\config.env и data\\prowlarr\\config.xml:
+в них хранятся ключи. Копия ключа API в базе BookOrbit зашифрована (AES-256-GCM).
+Настройки и база Prowlarr находятся в data\\prowlarr и не входят в дамп PostgreSQL.
+Для полной копии остановите BookOrbit и сохраните папку data целиком.
+Обновляйте весь комплект через Update-BookOrbit.cmd, а не через Prowlarr.
+
+Только если вы используете внешний сервер Prowlarr, укажите обе строки
+в data\\config.env и перезапустите BookOrbit:
   PROWLARR_URL=http://prowlarr:9696
-  PROWLARR_API_KEY=ваш-api-ключ-prowlarr
-  # PROWLARR_ALLOW_PRIVATE=1   раскомментируйте, если Prowlarr в локальной сети
-
-При следующем запуске лаунчер сам создаст источник «Prowlarr» с зашифрованным ключом
-(ключ шифрования BOOK_REQUEST_ENCRYPTION_KEY создаётся автоматически). Индексаторы Prowlarr
-появятся в BookOrbit автоматически после синхронизации.
-
-Другой способ — добавить источник вручную в интерфейсе: Настройки -> Сервер -> Запросы ->
-добавить источник Prowlarr, указать базовый URL и API-ключ. Если Prowlarr открыт по локальному
-адресу, включите «Allow private addresses». Подробнее: ${upstream}.
-`;
+  PROWLARR_API_KEY=ваш-ключ
+Встроенный процесс запускаться не будет. PROWLARR_ALLOW_PRIVATE=0 запрещает
+частные адреса для внешнего подключения. Чтобы просто отключить встроенный
+Prowlarr, не задавайте URL и API-ключ и добавьте PROWLARR_BUNDLED=0.
+` : '';
   const pluginSection = pluginNames
     ? `
 
@@ -68,7 +79,7 @@ ADDITIONAL_TERMS.md и THIRD-PARTY-NOTICES.txt).
 ${versions.join(', ')}.
 Сборка: ${info.packageRevision}, ${modifiedDate}.
 
-Требования: Windows 10 или 11, 64-разрядная. Около 1 ГБ на диске и 2 ГБ памяти.
+Требования: Windows 10 или 11, 64-разрядная. Рекомендуется от 2 ГБ на диске и 4 ГБ памяти.
 
 
 БЫСТРЫЙ СТАРТ
@@ -233,6 +244,7 @@ ${rule('-')}
 * Подробности — в журналах в папке data\\logs:
     launcher.log   запуск и остановка
     server.log     сам BookOrbit
+    prowlarr.log   запуск встроенного Prowlarr
     postgres-*.log база данных
 * Запуск с выводом журнала сервера прямо в окно:
     Start-BookOrbit.cmd --verbose
@@ -285,7 +297,11 @@ app\\patches, see ADDITIONAL_TERMS.md.
    before starting; otherwise the update check is skipped.
 ${pluginNamesEnglish ? `\nBundled indexers: ${pluginNamesEnglish}. Their signed BookOrbit update channels remain enabled; user-installed, changed, or updated plugins are preserved across portable upgrades.` : ''}
 
-All data lives in the data folder; settings are in data\\config.env.
+${component('Prowlarr') ? `Prowlarr and its private .NET runtime start automatically. The Internet Archive
+indexer is imported on first run. The UI is local only (normally 127.0.0.1:9696).
+Data and API key: data\\prowlarr. Use Update-BookOrbit.cmd for the whole package.
+Only set PROWLARR_URL and PROWLARR_API_KEY to use an external server instead.
+` : ''}All data lives in the data folder; settings are in data\\config.env.
 For access from other devices set HOST=0.0.0.0 in data\\config.env: the
 launcher then allows the port in the Windows firewall (a UAC confirmation
 may be needed), shows the computer's addresses - public one included - and
@@ -349,10 +365,11 @@ export function renderNotices(info, npmPackages) {
     'Changes:  Patched so the folder picker and library folder rules accept folders on any local',
     '          Windows drive (reached via per-drive junctions in LIBRARY_BROWSE_ROOT and stored',
     '          by canonical real path), and so the web client handles Windows drive paths.',
+    '          Also includes portable updates, Windows plugin loading and automatic Prowlarr sync.',
     ...(patchFiles.length > 0 ? [`Patches:  ${patchFiles.join(', ')}`] : []),
     '          Files that only matter to developers (source maps, type declarations) were left out.',
     'The launcher in runtime\\launcher and the batch files are a separate work that starts',
-    'BookOrbit and the database as independent programs.',
+    'BookOrbit, Prowlarr and the database as independent programs.',
     '',
   );
 
@@ -378,6 +395,7 @@ export function renderNotices(info, npmPackages) {
     if (component.licenseFile) lines.push(`          text: ${component.licenseFile.replace(/\//g, '\\')}`);
     lines.push(`Obtained: ${component.source}`);
     if (component.sha256) lines.push(`SHA-256:  ${component.sha256}`);
+    if (component.sha512) lines.push(`SHA-512:  ${component.sha512}`);
     if (component.sourceCode) lines.push(`Source:   ${component.sourceCode}`);
     if (component.note) lines.push(`Note:     ${component.note}`);
     if (component.packages) {

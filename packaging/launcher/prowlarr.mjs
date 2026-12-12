@@ -74,7 +74,10 @@ async function api(port, apiKey, route, method = 'GET', body) {
     headers: { 'X-Api-Key': apiKey, Accept: 'application/json', ...(body && { 'Content-Type': 'application/json' }) },
     body: body && JSON.stringify(body),
   });
-  if (!response.ok) throw new Error(`Prowlarr ${method} ${route}: HTTP ${response.status}`);
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`Prowlarr ${method} ${route}: HTTP ${response.status}`);
+  }
   return response.json();
 }
 
@@ -93,6 +96,23 @@ export async function seedInternetArchive(root, request, profileId) {
   }
   if (item && !item.enable) await request(`indexer/${item.id}?forceSave=true`, 'PUT', { ...item, enable: true });
   fs.unlinkSync(pending(root)); // a user removing or disabling it later has the last word
+}
+
+// Upstream adds an explicit inheritable Everyone/Modify ACE on Windows. Remove
+// only that exact rule from our private folder, not user or inherited permissions.
+function removeSharedAccess(root, log) {
+  const command = `
+    $ErrorActionPreference = 'Stop'
+    $acl = Get-Acl -LiteralPath $env:BO_PROWLARR_DATA
+    $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($everyone, 'Modify', 'ContainerInherit,ObjectInherit', 'InheritOnly', 'Allow')
+    $acl.RemoveAccessRuleSpecific($rule)
+    Set-Acl -LiteralPath $env:BO_PROWLARR_DATA -AclObject $acl
+  `;
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+    windowsHide: true, stdio: 'ignore', timeout: 10000, env: { ...process.env, BO_PROWLARR_DATA: dataDir(root) },
+  });
+  if (result.status !== 0) log('Could not restrict Prowlarr data permissions; use a private folder on NTFS');
 }
 
 export async function startProwlarr({ root, port, logFile, log, onSpawn, cancelled }) {
@@ -129,7 +149,18 @@ export async function startProwlarr({ root, port, logFile, log, onSpawn, cancell
       if (status.appName !== 'Prowlarr' || path.resolve(status.appData).toLowerCase() !== dataDir(root).toLowerCase()) {
         throw new Error('Unexpected instance on the Prowlarr port');
       }
-      await seedInternetArchive(root, request, profiles[0].id);
+      removeSharedAccess(root, log);
+      // Definition updates can briefly overlap initial setup. Never stop a healthy
+      // manager because a single optional source could not be initialized.
+      for (let attempt = 1; attempt <= 3 && !cancelled(); attempt++) {
+        try {
+          await seedInternetArchive(root, request, profiles[0].id);
+          break;
+        } catch (error) {
+          log(`Internet Archive setup (attempt ${attempt}): ${error.message}`);
+          if (attempt < 3) await sleep(750);
+        }
+      }
       log(`Prowlarr ${status.version}, .NET ${status.runtimeVersion} ready on ${baseUrl(port)}`);
       return { prowlarrUrl: baseUrl(port), prowlarrApiKey: apiKey, prowlarrAllowPrivate: true };
     }

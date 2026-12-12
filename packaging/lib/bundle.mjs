@@ -52,7 +52,7 @@ export async function assembleBundle(ctx, state) {
   const revision = state.revision ?? 'dev';
   const info = {
     name: 'BookOrbit portable build for Windows (unofficial)',
-    notice: 'Unofficial packaging of a modified BookOrbit build (patched: library folders and books on other drives, portable self-update). Not an official BookOrbit release.',
+    notice: 'Unofficial packaging of a modified BookOrbit build (patched: multi-drive libraries, portable self-update, plugin paths and Prowlarr sync). Not an official BookOrbit release.',
     appVersion: upstream.version,
     packagingRepository: resolvePackagingRepoUrl(),
     upstream: { repository: upstream.repo.replace(/\.git$/, ''), tag: upstream.tag, commit: upstream.commit },
@@ -215,7 +215,8 @@ export async function verifyBundle(ctx, bundle) {
       continue;
     }
     if (!pe) continue;
-    if (!pe.is64 && !pe.anyCpu) problems.push(`not a 64-bit program: ${entry.rel}`);
+    const managedDll = pe.anyCpu && /^runtime\/(dotnet|prowlarr\/bin)\/.*\.dll$/i.test(entry.rel.split(path.sep).join('/'));
+    if (!pe.is64 && !managedDll) problems.push(`not a 64-bit program: ${entry.rel}`);
     const dirs = searchDirectories(dir, path.dirname(entry.full));
     const check = (name, delayed) => {
       importCount++;

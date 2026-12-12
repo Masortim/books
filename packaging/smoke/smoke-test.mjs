@@ -8,6 +8,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,7 +65,7 @@ const RUSSIAN_TITLES = {
   'stop: server and database shut down cleanly': 'Остановка: сервер и база данных завершаются корректно',
   'graceful shutdown reached the server': 'Сервер завершается штатно, без принудительного снятия',
   'restart: data is still there, no setup needed': 'Перезапуск: данные на месте, повторная настройка не нужна',
-  'killed launcher: nothing is left running': 'Если программу запуска снять принудительно, сервер и база данных тоже останавливаются',
+  'killed launcher: nothing is left running': 'После принудительного завершения лаунчера останавливаются BookOrbit, Prowlarr и база данных',
   'start after a kill works': 'После принудительного снятия программа запускается снова',
   'remote access: HOST=0.0.0.0 makes BookOrbit reachable from other devices': 'Удалённый доступ: с HOST=0.0.0.0 BookOrbit доступен с других устройств и из интернета (нужен проброс порта на роутере)',
   'a large server log is rotated': 'Журнал сервера не растёт без ограничений: большой файл сменяется новым',
@@ -562,6 +563,7 @@ const credentials = { username: 'admin', password: 'Sm0ke-Test!Passw0rd' };
 // Validate the real processes, not just the presence of an archive or a database row.
 // t=caps goes through BookOrbit's Torznab adapter without depending on a public website.
 let firstProwlarr;
+let verifiedProwlarr;
 async function checkProwlarr(lock, buildInfo) {
   if (!IS_WIN) return;
   const instance = lock.prowlarr;
@@ -605,6 +607,7 @@ async function checkProwlarr(lock, buildInfo) {
   expect(test.json?.success && test.json.version === status.version && test.json.sourceCount === 1, `BookOrbit manager test: HTTP ${test.status}`);
   const caps = await api('POST', `/admin/request-indexers/${source.id}/test`);
   expect(caps.json?.success, `Torznab caps via BookOrbit: HTTP ${caps.status}`);
+  verifiedProwlarr = { version: status.version, dotnet: status.runtimeVersion };
   return `Prowlarr ${status.version}, .NET ${status.runtimeVersion}, ${url}; manager test and Torznab caps OK`;
 }
 
@@ -975,7 +978,18 @@ async function main() {
   });
 
   await check('restart: data is still there, no setup needed', async () => {
-    const second = await startLauncher();
+    // Simulate another installation taking the previous port. The launcher must
+    // move its own child and reconnect the same manager, not take over that port.
+    const port = first.lock.prowlarr?.port;
+    const busy = port ? net.createServer((socket) => socket.destroy()) : null;
+    let second;
+    try {
+      if (busy) await new Promise((resolve, reject) => busy.once('error', reject).listen(port, '127.0.0.1', resolve));
+      second = await startLauncher();
+      if (busy) expect(second.lock.prowlarr && second.lock.prowlarr.port !== port, 'no fallback from occupied Prowlarr port');
+    } finally {
+      busy?.close();
+    }
     base = second.lock.localUrl;
     const status = await api('GET', '/auth/setup-status', { auth: false });
     expect(status.json?.needsSetup === false, 'setup is requested again');
@@ -1009,7 +1023,7 @@ async function main() {
       expect(Date.now() - begin < 90000, `still running after 90 s (lock gone: ${lockGone}, database stopped: ${pidGone}, server stopped: ${serverGone}, Prowlarr stopped: ${prowlarrGone})`);
       await sleep(1000);
     }
-    return `server and database were stopped by the watchdog after ${Math.round((Date.now() - begin) / 1000)} s`;
+    return `server, Prowlarr and database were stopped by the watchdog after ${Math.round((Date.now() - begin) / 1000)} s`;
   });
 
   // A server log that has grown large while BookOrbit ran: it has to be replaced by a new file.
@@ -1466,6 +1480,7 @@ const failed = checks.filter((item) => !item.ok);
 const skipped = checks.filter((item) => item.skipped);
 const result = {
   ok: failed.length === 0 && !fatal,
+  prowlarr: verifiedProwlarr,
   seconds: Math.round((Date.now() - started) / 1000),
   environment: environmentSummary(),
   system: IS_WIN ? `${os.version()} (${os.release()})` : `${process.platform} ${os.release()}`,
