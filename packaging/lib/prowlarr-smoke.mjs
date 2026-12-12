@@ -15,10 +15,19 @@ const CAPS_PROTOCOLS = ['torznab', 'newznab'];
  */
 export function protocolsNeedingCapsCheck(sources, verified = new Set()) {
   return CAPS_PROTOCOLS.filter((protocol) => !verified.has(protocol) &&
-    [...sources.values()].some((source) => source.adapterType === protocol));
+    [...sources.values()].some((source) => source.adapterType === protocol && source.available && source.enabled));
 }
 
-export function validateSyncedBookSources(catalog, rows) {
+export function validatePersistedBookSources(previous, current) {
+  const missing = [...previous.keys()].filter((name) => !current.has(name));
+  if (missing.length) throw new Error(`Prowlarr sources disappeared: ${missing.join(', ')}`);
+  for (const [name, source] of current) {
+    const prior = previous.get(name);
+    if (prior && prior.id !== source.id) throw new Error(`${name} was replaced on restart`);
+  }
+}
+
+export function validateSyncedBookSources(catalog, rows, { requireHealthy = true } = {}) {
   const expected = new Map([
     ...catalog.map(({ name }) => [name, 'torznab']),
     ...NATIVE_SOURCES,
@@ -32,7 +41,13 @@ export function validateSyncedBookSources(catalog, rows) {
   for (const source of rows) {
     const expectedType = expected.get(source.name);
     if (!expectedType) throw new Error(`unexpected book source imported: ${source.name}`);
-    if (!source.available || !source.enabled || source.adapterType !== expectedType) {
+    if (source.adapterType !== expectedType) {
+      const expected = requireHealthy
+        ? `${source.name} not imported and enabled as ${expectedType}`
+        : `${source.name} has adapter type ${source.adapterType}, expected ${expectedType}`;
+      throw new Error(expected);
+    }
+    if (requireHealthy && (!source.available || !source.enabled)) {
       throw new Error(`${source.name} not imported and enabled as ${expectedType}`);
     }
     if (sources.has(source.name)) throw new Error(`duplicate book source imported: ${source.name}`);

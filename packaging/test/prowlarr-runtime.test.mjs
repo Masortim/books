@@ -10,7 +10,7 @@ import { prepareProwlarrData, prowlarrEnv, prowlarrMode, recoverBundledProwlarr 
 import { readPeImports } from '../lib/pe.mjs';
 import { latestProwlarrPins, prowlarrPin, dotnetPin, consoleChannel } from '../lib/prowlarr-sources.mjs';
 import { bookCatalog, prepareConsole } from '../lib/prowlarr.mjs';
-import { protocolsNeedingCapsCheck, validateSyncedBookSources } from '../lib/prowlarr-smoke.mjs';
+import { protocolsNeedingCapsCheck, validatePersistedBookSources, validateSyncedBookSources } from '../lib/prowlarr-smoke.mjs';
 import { readJson, writeJson } from '../lib/util.mjs';
 
 function scratch(t) {
@@ -184,8 +184,8 @@ test('book catalog is derived from checksum-pinned, public, anonymous HTTPS book
 
 test('smoke tests live caps once per reachable protocol, not on every lifecycle restart', () => {
   const sources = new Map([
-    ['BigFANGroup', { adapterType: 'torznab' }],
-    ['NZBIndex', { adapterType: 'newznab' }],
+    ['BigFANGroup', { adapterType: 'torznab', available: true, enabled: true }],
+    ['NZBIndex', { adapterType: 'newznab', available: true, enabled: true }],
   ]);
   const verified = new Set();
 
@@ -195,8 +195,30 @@ test('smoke tests live caps once per reachable protocol, not on every lifecycle 
   verified.add('newznab');
   assert.deepEqual(protocolsNeedingCapsCheck(sources, verified), []);
 
-  const torznabOnly = new Map([['BigFANGroup', { adapterType: 'torznab' }]]);
+  const torznabOnly = new Map([['BigFANGroup', { adapterType: 'torznab', available: true, enabled: true }]]);
   assert.deepEqual(protocolsNeedingCapsCheck(torznabOnly), ['torznab']);
+  assert.deepEqual(protocolsNeedingCapsCheck(new Map([
+    ['BigFANGroup', { adapterType: 'torznab', available: false, enabled: true }],
+    ['Disabled', { adapterType: 'newznab', available: true, enabled: false }],
+  ])), []);
+});
+
+test('smoke lifecycle validation tolerates temporary unavailability but requires persisted IDs', () => {
+  const initial = new Map([
+    ['BigFANGroup', { id: 10, available: true, enabled: true }],
+    ['NZBIndex', { id: 20, available: true, enabled: true }],
+  ]);
+  const restarted = new Map([
+    ['BigFANGroup', { id: 10, available: false, enabled: false }],
+    ['NZBIndex', { id: 20, available: true, enabled: true }],
+    ['New source', { id: 30, available: true, enabled: true }],
+  ]);
+  assert.doesNotThrow(() => validatePersistedBookSources(initial, restarted));
+  assert.throws(() => validatePersistedBookSources(initial, new Map([['NZBIndex', restarted.get('NZBIndex')]])), /sources disappeared: BigFANGroup/);
+  assert.throws(() => validatePersistedBookSources(initial, new Map([
+    ['BigFANGroup', { ...restarted.get('BigFANGroup'), id: 11 }],
+    ['NZBIndex', restarted.get('NZBIndex')],
+  ])), /BigFANGroup was replaced on restart/);
 });
 
 test('smoke validation accepts a healthy subset and checks protocol and availability', () => {
@@ -211,6 +233,10 @@ test('smoke validation accepts a healthy subset and checks protocol and availabi
   assert.throws(() => validateSyncedBookSources(catalog, []), /no reachable book sources/);
   assert.throws(() => validateSyncedBookSources(catalog, [{ ...rows[0], available: false }]), /not imported and enabled/);
   assert.throws(() => validateSyncedBookSources(catalog, [{ ...rows[0], adapterType: 'newznab' }]), /not imported and enabled/);
+  const unhealthy = validateSyncedBookSources(catalog, [{ ...rows[0], available: false, enabled: false }], { requireHealthy: false });
+  assert.equal(unhealthy.sources.get('Internet Archive').available, false);
+  assert.equal(unhealthy.sources.get('Internet Archive').enabled, false);
+  assert.throws(() => validateSyncedBookSources(catalog, [{ ...rows[0], adapterType: 'newznab' }], { requireHealthy: false }), /adapter type/);
   assert.throws(() => validateSyncedBookSources(catalog, [{ ...rows[0], name: 'Unknown' }]), /unexpected book source/);
 });
 
