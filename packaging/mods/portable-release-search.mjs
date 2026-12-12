@@ -17,11 +17,13 @@ import { buildSearchText } from './search-text';
 export function portableBookTitle(query: ReleaseQuery): string | undefined {
   if (query.mediaKind !== 'ebook') return;
   const full = buildSearchText({ ...query, author: null });
-  if (full.split(/\s+/u).length < 6) return;
+  if (full.split(/\s+/u).length < 4) return;
   const [head, subject] = full.split(/:\s+/u, 2);
-  const main = subject && !head.includes(' ') ? subject : head;
-  const title = main.split(/[.!?]\s+|\s+[-–—]\s+/u, 1)[0].trim();
-  if (title === full || title.length < 12 || title.split(/\s+/u).length < 3) return;
+  // Metadata frequently prefixes a meaningful subtitle with a broad catalog label (for example,
+  // "База данных: конспект лекций"). Search the subtitle on its own when it has two real words.
+  const main = subject && subject.trim().split(/\s+/u).length >= 2 ? subject : head;
+  const title = main.split(/[.!?]\s+|,\s+|\s+[-–—]\s+/u, 1)[0].trim();
+  if (title === full || title.length < 12 || title.split(/\s+/u).length < 2) return;
   if ((title.match(/\p{L}{3,}/gu) ?? []).length < 2) return;
   return title;
 }
@@ -54,7 +56,11 @@ const title = 'Самоучитель: своя нейросеть с нуля. 
 const request = { id: 42, title, authors: ['Александр Сивичев'], language: 'ru', mediaKind: 'ebook' } as BookRequestRow;
 const candidate = { indexerId: 1, title, guid: 'ru', format: 'fb2', language: 'ru', seeders: null, sizeBytes: null };
 
-function makeService(search: ReturnType<typeof vi.fn>, priorities: (number | null)[] = [15]) {
+function makeService(
+  search: ReturnType<typeof vi.fn>,
+  priorities: (number | null)[] = [15],
+  lock: Pick<IndexerOperationLock, 'run'> = new IndexerOperationLock(),
+) {
   const configs = priorities.map((managerPriority, i) => ({
     id: i + 1, adapterType: 'torznab', name: 'Books', disabledMediaKinds: [], categories: { ebook: [7020] },
     managerId: managerPriority == null ? null : 1, managerPriority, perIndexerTimeoutSeconds: 10, overallSearchBudgetSeconds: 30,
@@ -65,7 +71,7 @@ function makeService(search: ReturnType<typeof vi.fn>, priorities: (number | nul
   };
   const registry = { find: () => ({ mediaKinds: ['ebook'], search }), seedsBack: () => true, delivery: () => 'torrent' };
   const automation = { get: async () => ({ profiles: emptyReleaseProfiles() }) };
-  return new IndexerSearchService(indexers as never, registry as never, automation as never, new IndexerOperationLock());
+  return new IndexerSearchService(indexers as never, registry as never, automation as never, lock as never);
 }
 
 it('retries the distinctive Russian title on a miss, without dropping languages, formats, categories or the deadline', async () => {
@@ -97,6 +103,22 @@ it('can recover from entirely filtered hits, but never retries a throttle or a u
   expect(match).toHaveBeenCalledTimes(1);
 });
 
+it('returns a timeout instead of waiting forever for an indexer operation lock', async () => {
+  const controller = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+  try {
+    const lock = { run: () => new Promise<never>(() => {}) };
+    const service = makeService(vi.fn(), [15], lock);
+    const pending = service.search(request);
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort(new DOMException('test timeout', 'TimeoutError'));
+    const result = await pending;
+    expect(result.indexers[0]).toMatchObject({ ok: false, failure: 'timeout' });
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
 it('starts unmanaged and priority sources first when queued, without reordering the picker', async () => {
   const search = vi.fn().mockResolvedValue([candidate]);
   const result = await makeService(search, [35, 15, null, 15]).search(request);
@@ -109,6 +131,7 @@ it('does not invent a broad fallback for short, single-clause or audio titles', 
     expect(portableBookTitle({ title: text, mediaKind: 'ebook' } as ReleaseQuery)).toBeUndefined();
   }
   expect(portableBookTitle({ title, mediaKind: 'audiobook' } as ReleaseQuery)).toBeUndefined();
+  expect(portableBookTitle({ title: 'База данных: конспект лекций', mediaKind: 'ebook' } as ReleaseQuery)).toBe('конспект лекций');
 });
 `;
 
@@ -133,11 +156,41 @@ export const portableReleaseSearchMod = {
       next = replaceOnce(next, 'const MAX_CONCURRENT_SEARCHES = 3;', 'const MAX_CONCURRENT_SEARCHES = 3;\nconst MAX_TOTAL_SEARCH_MS = 45_000;',
         { modId: MOD_ID, file: SERVICE, marker: 'const MAX_TOTAL_SEARCH_MS = 45_000;' });
       const searchLine = '        outcomes.push(await this.searchOne(config, query, config.managerId == null ? undefined : managerDeadlines.get(config.managerId)));';
-      const boundedSearch = `        const configuredDeadline = config.managerId == null ? undefined : managerDeadlines.get(config.managerId);\n        const deadlineAt = Math.min(now + MAX_TOTAL_SEARCH_MS, configuredDeadline ?? Number.POSITIVE_INFINITY);\n        if (deadlineAt <= Date.now()) {\n          outcomes.push({ config, releases: [], failure: 'timeout', error: 'The overall indexer search budget expired' });\n          continue;\n        }\n        outcomes.push(await this.searchOne(config, query, deadlineAt));`;
+      const boundedSearch = `        const configuredDeadline = config.managerId == null ? undefined : managerDeadlines.get(config.managerId);\n        const deadlineAt = Math.min(now + MAX_TOTAL_SEARCH_MS, configuredDeadline ?? Number.POSITIVE_INFINITY);\n        if (deadlineAt <= Date.now()) {\n          outcomes.push({ config, releases: [], failure: 'timeout', error: 'The overall indexer search budget expired before this source started' });\n          continue;\n        }\n        try {\n          const operation = this.searchOne(config, query, deadlineAt);\n          const bounded = withDeadline(operation, AbortSignal.timeout(Math.max(1, deadlineAt - Date.now())),\n            () => new IndexerSearchException('timeout', config.name + ' exceeded the overall search budget'));\n          outcomes.push(await bounded);\n        } catch (error) {\n          outcomes.push({ config, releases: [], failure: 'timeout', error: error instanceof Error ? error.message : String(error) });\n        }`;
       next = replaceOnce(next, searchLine, boundedSearch,
         { modId: MOD_ID, file: SERVICE, marker: 'The overall indexer search budget expired' });
       next = replaceOnce(next, /^      if \(releases\.length === 0 && config\.autoExpandCategories\b/m,
         (anchor) => FALLBACK_TS + anchor, { modId: MOD_ID, file: SERVICE, marker: 'const shorter = portableBookTitle(query);' });
+      return next;
+    });
+    const PICKER_SEARCH = 'client/src/features/book-requests/composables/useReleasePicker.ts';
+    editSource(srcDir, PICKER_SEARCH, (source) => {
+      let next = replaceOnce(source, 'const SEARCH_CACHE_LIMIT = 8', `const SEARCH_CACHE_LIMIT = 8\nconst SEARCH_REQUEST_TIMEOUT_MS = 60_000\n\n// Stop the picker spinner even if a proxy or server request never settles. The server also has\n// a shorter bounded indexer-search budget; this is the client-side last resort.\nfunction withSearchTimeout<T>(work: Promise<T>): Promise<T | null> {\n  let timer: ReturnType<typeof setTimeout> | undefined\n  const timeout = new Promise<null>((resolve) => {\n    timer = setTimeout(() => resolve(null), SEARCH_REQUEST_TIMEOUT_MS)\n  })\n  return Promise.race([work, timeout]).finally(() => {\n    if (timer !== undefined) clearTimeout(timer)\n  })\n}`,
+        { modId: MOD_ID, file: PICKER_SEARCH, marker: 'function withSearchTimeout<T>' });
+      next = replaceOnce(next, 'const pending = (async () => {', 'const pending = withSearchTimeout((async () => {',
+        { modId: MOD_ID, file: PICKER_SEARCH, marker: 'const pending = withSearchTimeout(' });
+      next = replaceOnce(next, '  })()\n  rememberSearch(path, { startedAt, result: null, pending })', '  })())\n  rememberSearch(path, { startedAt, result: null, pending })',
+        { modId: MOD_ID, file: PICKER_SEARCH, marker: '  })())\n  rememberSearch(path, { startedAt, result: null, pending })' });
+      const customSearch = [
+        "        const res = await api(`${path}/search`, {",
+        "          method: 'POST',",
+        "          headers: { 'Content-Type': 'application/json' },",
+        "          body: JSON.stringify(options.overrides),",
+        '        })',
+        '        result = res.ok ? ((await res.json()) as ReleaseSearchResult) : null',
+      ].join('\n');
+      const boundedCustomSearch = [
+        '        result = await withSearchTimeout((async () => {',
+        "          const res = await api(`${path}/search`, {",
+        "            method: 'POST',",
+        "            headers: { 'Content-Type': 'application/json' },",
+        '            body: JSON.stringify(options.overrides),',
+        '          })',
+        '          return res.ok ? ((await res.json()) as ReleaseSearchResult) : null',
+        '        })())',
+      ].join('\n');
+      next = replaceOnce(next, customSearch, boundedCustomSearch,
+        { modId: MOD_ID, file: PICKER_SEARCH, marker: 'result = await withSearchTimeout((async () =>' });
       return next;
     });
     editSource(srcDir, PICKER, (source) => {
@@ -186,7 +239,9 @@ export const portableReleaseSearchMod = {
     const { text } = readSource(srcDir, SERVICE);
     const picker = readSource(srcDir, PICKER).text;
     if (!text.includes('const shorter = portableBookTitle(query);') || !text.includes('a.managerPriority ?? 0') ||
-        !text.includes('MAX_TOTAL_SEARCH_MS = 45_000') || !text.includes('overall indexer search budget expired') ||
+        !text.includes('MAX_TOTAL_SEARCH_MS = 45_000') || !text.includes('overall indexer search budget expired before this source started') ||
+        !text.includes('withDeadline(operation, AbortSignal.timeout') ||
+        !readSource(srcDir, 'client/src/features/book-requests/composables/useReleasePicker.ts').text.includes('SEARCH_REQUEST_TIMEOUT_MS = 60_000') ||
         !readSource(srcDir, HELPER).text.includes('export function portableBookTitle') ||
         !picker.includes('max-h-[30vh]') || !picker.includes("showEachSource ? 'bookRequests.releases.criteria.closeSearch'") ||
         !picker.includes('sourcesCondensed.value ? [] : sourceRows.value')) {

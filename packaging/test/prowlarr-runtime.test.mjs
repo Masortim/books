@@ -203,6 +203,7 @@ function fakeProwlarr(rows = []) {
   const calls = [];
   const request = (route, method = 'GET', body) => {
     calls.push([route, method, body]);
+    if (route === 'indexer/test') return {};
     if (method === 'GET') return [...rows];
     if (method === 'POST') {
       const definitionName = body.fields.find((field) => field.name === 'definitionFile')?.value ?? body.name;
@@ -216,7 +217,7 @@ function fakeProwlarr(rows = []) {
   return { calls, request, rows };
 }
 
-test('first launch enables multiple Torznab and Usenet sources without a live tracker test; restarts respect deletions', async (t) => {
+test('first launch probes sources before enabling and restarts quarantine sources that stop responding', async (t) => {
   const { root, key, data, db } = install(t);
   assert.match(key, /^[0-9a-f]{32}$/);
   assert.notEqual(key, install(t).key);
@@ -228,14 +229,22 @@ test('first launch enables multiple Torznab and Usenet sources without a live tr
   assert.match(fs.readFileSync(path.join(data, 'Definitions', 'noname-club.yml'), 'utf8'), /id: noname-club/);
   const { calls, request, rows } = fakeProwlarr();
   await seedBookIndexers(plan, request, 9);
-  assert.deepEqual(rows.map((row) => row.name), ['Internet Archive', 'NoNaMe Club', 'NZBIndex', 'Knaben', 'Extra', 'Anidex']);
-  assert.equal(calls.length, rows.length * 2 + 1);
+  assert.deepEqual(rows.map((row) => row.name).sort(), ['Anidex', 'Extra', 'Internet Archive', 'Knaben', 'NZBIndex', 'NoNaMe Club'].sort());
+  assert.equal(calls.filter(([route]) => route === 'indexer/test').length, rows.length);
+  assert.equal(calls.filter(([route, method]) => route === 'indexer' && method === 'POST').length, rows.length);
+  assert.equal(calls.filter(([, method]) => method === 'PUT').length, rows.length);
   for (const [route, method, body] of calls.slice(1)) {
-    assert.equal(body.appProfileId, 9);
-    assert.equal(body.privacy, 'public');
-    assert.equal(body.enable, method === 'PUT');
-    assert.equal(route, method === 'PUT' ? `indexer/${body.id}?forceSave=true` : 'indexer');
-    assert.ok(body.fields.every((field) => ['definitionFile', 'baseUrl'].includes(field.name)));
+    if (route === 'indexer/test') {
+      assert.equal(body.enable, false);
+      assert.equal(body.appProfileId, 9);
+    }
+    if (route === 'indexer' && method === 'POST') {
+      assert.equal(body.appProfileId, 9);
+      assert.equal(body.privacy, 'public');
+      assert.equal(body.enable, false);
+      assert.ok(body.fields.every((field) => ['definitionFile', 'baseUrl'].includes(field.name)));
+    }
+    if (method === 'PUT') assert.equal(body.enable, true);
   }
   assert.ok(rows.every((row) => row.enable));
   const usenet = rows.find((row) => row.protocol === 'usenet');
@@ -249,7 +258,61 @@ test('first launch enables multiple Torznab and Usenet sources without a live tr
   rows[0].enable = false;
   const restarted = fakeProwlarr(rows);
   await seedBookIndexers(prepareBookIndexers(root), restarted.request, 9);
-  assert.equal(restarted.calls.length, 0);
+  assert.equal(restarted.calls.filter(([route]) => route === 'indexer/test').length, 4);
+  assert.equal(restarted.calls.filter(([, method]) => method === 'PUT').length, 0);
+});
+
+test('a failed initial Prowlarr probe leaves that endpoint out and retries on the next launch', async (t) => {
+  const { root } = install(t);
+  const initial = fakeProwlarr();
+  const warnings = [];
+  await seedBookIndexers(prepareBookIndexers(root), (route, method, body) => {
+    if (route === 'indexer/test' && body.name === 'Internet Archive') throw new Error('HTTP 404');
+    return initial.request(route, method, body);
+  }, 1, { log: (message) => warnings.push(message) });
+  assert.equal(initial.rows.some((row) => row.name === 'Internet Archive'), false);
+  assert.match(warnings.join(' '), /internetarchive setup .*live availability check failed/);
+
+  await seedBookIndexers(prepareBookIndexers(root), initial.request, 1);
+  assert.equal(initial.rows.some((row) => row.name === 'Internet Archive'), true);
+});
+
+test('offline seeded sources are quarantined, then require an explicit re-enable after recovery', async (t) => {
+  const { root, data } = install(t);
+  const initial = fakeProwlarr();
+  await seedBookIndexers(prepareBookIndexers(root), initial.request, 1);
+  const archive = initial.rows.find((row) => row.name === 'Internet Archive');
+  const warnings = [];
+  await seedBookIndexers(prepareBookIndexers(root), (route, method, body) => {
+    if (route === 'indexer/test' && body.name === 'Internet Archive') throw new Error('HTTP 400');
+    return initial.request(route, method, body);
+  }, 1, { log: (message) => warnings.push(message) });
+  assert.equal(archive.enable, false);
+  assert.match(warnings.join(' '), /internetarchive failed its live availability check and was disabled/);
+  const state = readJson(path.join(data, 'portable-book-indexers.json'));
+  assert.equal(state.unavailable.internetarchive, archive.id);
+
+  const recovered = fakeProwlarr(initial.rows);
+  const recoveryLog = [];
+  await seedBookIndexers(prepareBookIndexers(root), recovered.request, 1, { log: (message) => recoveryLog.push(message) });
+  assert.equal(archive.enable, false);
+  assert.equal(recovered.calls.filter(([, method]) => method === 'PUT').length, 0);
+  assert.match(recoveryLog.join(' '), /is reachable again; it remains disabled until you enable it/);
+});
+
+test('a rate-limited health check never disables an otherwise working source', async (t) => {
+  const { root } = install(t);
+  const initial = fakeProwlarr();
+  await seedBookIndexers(prepareBookIndexers(root), initial.request, 1);
+  const archive = initial.rows.find((row) => row.name === 'Internet Archive');
+  const warnings = [];
+  const { request: healthyRequest } = fakeProwlarr(initial.rows);
+  await seedBookIndexers(prepareBookIndexers(root), (route, method, body) => {
+    if (route === 'indexer/test' && body.name === 'Internet Archive') throw new Error('Prowlarr POST indexer/test: HTTP 429');
+    return healthyRequest(route, method, body);
+  }, 1, { log: (message) => warnings.push(message) });
+  assert.equal(archive.enable, true);
+  assert.equal(warnings.some((message) => message.includes('health check was inconclusive')), true);
 });
 
 test('upgrade respects a removed Internet Archive, renamed/disabled indexers, conflicting names and refreshed definitions', async (t) => {
@@ -284,7 +347,9 @@ test('a failed enable is retried only for the created id, and does not block oth
   assert.ok(rows.slice(1).every((row) => row.enable));
   const restarted = fakeProwlarr(rows);
   await seedBookIndexers(prepareBookIndexers(root), restarted.request, 1);
-  assert.deepEqual(restarted.calls.map(([route]) => route), ['indexer', 'indexer/100?forceSave=true']);
+  assert.equal(restarted.calls[0][0], 'indexer');
+  assert.equal(restarted.calls.filter(([route]) => route === 'indexer/test').length, 6);
+  assert.equal(restarted.calls.at(-1)[0], 'indexer/100?forceSave=true');
   assert.equal(rows[0].enable, true);
 });
 
