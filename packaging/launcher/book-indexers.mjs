@@ -1,5 +1,5 @@
-// Only for the launcher-owned Prowlarr. No probing trackers, guessing login details,
-// or enabling arbitrary definitions from the user's Definitions/Custom folder.
+// Only for the launcher-owned Prowlarr. Use its native per-indexer test before enabling
+// bundled defaults; never guess mirrors or enable arbitrary user Definitions/Custom files.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,6 +13,7 @@ const NATIVE = [
   { id: 'anidex', name: 'Anidex', implementation: 'Anidex', configContract: 'AnidexSettings', protocol: 'torrent', baseUrl: 'https://anidex.info/' },
 ];
 const CORE = new Set(['internetarchive', 'ebookbay', 'bigfangroup', 'noname-club', 'megapeer', 'torrentby', 'nzbindex', 'knaben']);
+const MAX_PARALLEL_HEALTH_CHECKS = 8;
 
 export function bookIndexerMode(value = 'all') {
   const mode = String(value).trim().toLowerCase();
@@ -33,11 +34,16 @@ export function prepareBookIndexers(root, mode = 'all', log = () => {}) {
   const definitions = path.join(data, 'Definitions');
   const file = path.join(data, 'portable-book-indexers.json');
   const legacy = path.join(data, '.portable-indexer-pending');
-  const plan = { file, state: { version: 1, sources: {} }, pending: [] };
+  const plan = { file, state: { version: 1, sources: {}, unavailable: {} }, pending: [], sources: [] };
+  plan.state.unavailable ??= {};
   fs.mkdirSync(data, { recursive: true });
   if (fs.existsSync(file)) {
     plan.state = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (plan.state?.version !== 1 || !plan.state.sources || typeof plan.state.sources !== 'object' || Array.isArray(plan.state.sources)) {
+      throw new Error('Invalid portable-book-indexers.json');
+    }
+    plan.state.unavailable ??= {};
+    if (typeof plan.state.unavailable !== 'object' || Array.isArray(plan.state.unavailable)) {
       throw new Error('Invalid portable-book-indexers.json');
     }
   } else {
@@ -53,21 +59,32 @@ export function prepareBookIndexers(root, mode = 'all', log = () => {}) {
   fs.mkdirSync(definitions, { recursive: true });
   const catalog = JSON.parse(fs.readFileSync(path.join(runtime, 'book-indexers.json'), 'utf8'));
   for (const { id, name, baseUrl, sha256 } of catalog) {
-    if (plan.state.sources[id] === 'done' || (mode === 'core' && !CORE.has(id))) continue;
+    const source = { id, name, baseUrl, protocol: 'torrent', implementation: 'Cardigann', configContract: 'CardigannSettings' };
+    if (mode === 'core' && !CORE.has(id)) {
+      if (plan.state.sources[id] === 'done') plan.sources.push(source);
+      continue;
+    }
+    plan.sources.push(source);
+    if (plan.state.sources[id] === 'done' || plan.state.sources[id] === 'external') continue;
     try {
       if (!/^[a-z0-9-]+$/.test(id) || !/^https:\/\/[\w.-]+\.[a-z]+\/$/.test(baseUrl)) throw new Error('invalid definition');
-      const source = path.join(runtime, `${id}.yml`);
+      const sourceFile = path.join(runtime, `${id}.yml`);
       const target = path.join(definitions, `${id}.yml`);
-      if (createHash('sha256').update(fs.readFileSync(source)).digest('hex') !== sha256) throw new Error('checksum mismatch');
+      if (createHash('sha256').update(fs.readFileSync(sourceFile)).digest('hex') !== sha256) throw new Error('checksum mismatch');
       // Do not roll back definitions refreshed by Prowlarr itself.
-      if (!fs.existsSync(target)) fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
-      plan.pending.push({ id, name, baseUrl, protocol: 'torrent', implementation: 'Cardigann', configContract: 'CardigannSettings' });
+      if (!fs.existsSync(target)) fs.copyFileSync(sourceFile, target, fs.constants.COPYFILE_EXCL);
+      plan.pending.push(source);
     } catch (error) {
       log(`Prowlarr definition ${id}: ${error.message}`);
     }
   }
   for (const source of NATIVE) {
-    if (plan.state.sources[source.id] !== 'done' && (mode === 'all' || CORE.has(source.id))) plan.pending.push(source);
+    if (mode !== 'all' && !CORE.has(source.id)) {
+      if (plan.state.sources[source.id] === 'done') plan.sources.push(source);
+      continue;
+    }
+    plan.sources.push(source);
+    if (plan.state.sources[source.id] !== 'done' && plan.state.sources[source.id] !== 'external') plan.pending.push(source);
   }
   plan.pending.sort((a, b) => Number(CORE.has(b.id)) - Number(CORE.has(a.id)));
   fs.rmSync(legacy, { force: true });
@@ -102,13 +119,85 @@ function pendingFingerprint(row) {
   ])).digest('hex');
 }
 
-async function seedOne(plan, request, profileId, existing, source) {
+function temporaryHealthFailure(error) {
+  return /\bHTTP (?:429|5\d\d)\b/.test(error instanceof Error ? error.message : String(error));
+}
+
+function exactDefinition(row, source) {
+  if (row.name?.toLowerCase() !== source.name.toLowerCase() || row.implementation !== source.implementation ||
+      row.protocol !== source.protocol || row.privacy !== 'public') return false;
+  if (source.implementation === 'Cardigann') {
+    return row.definitionName === source.id || field(row, 'definitionFile') === source.id;
+  }
+  return true;
+}
+
+/** Check only our pinned default entries; custom/user indexers and intentionally disabled rows stay untouched. */
+async function checkExistingSources(plan, request, existing, { log, cancelled, until }) {
+  const queue = plan.sources.filter((source) => plan.state.sources[source.id] === 'done');
+  const worker = async () => {
+    for (let source = queue.shift(); source !== undefined; source = queue.shift()) {
+      if (cancelled() || Date.now() >= until) return;
+      const item = existing.find((row) => exactDefinition(row, source));
+      if (!item) {
+        delete plan.state.unavailable[source.id];
+        continue;
+      }
+      const wasQuarantined = plan.state.unavailable[source.id] === item.id;
+      if (!item.enable && !wasQuarantined) continue;
+      try {
+        await request('indexer/test', 'POST', item);
+        if (wasQuarantined) {
+          delete plan.state.unavailable[source.id];
+          save(plan);
+          log(`Prowlarr ${source.id} is reachable again; it remains disabled until you enable it`);
+        }
+      } catch (error) {
+        if (temporaryHealthFailure(error)) {
+          log(`Prowlarr ${source.id} health check was inconclusive; keeping it enabled (${error.message})`);
+          continue;
+        }
+        if (item.enable) {
+          try {
+            await request(`indexer/${item.id}?forceSave=true`, 'PUT', { ...item, enable: false });
+            item.enable = false;
+            plan.state.unavailable[source.id] = item.id;
+            save(plan);
+            log(`Prowlarr ${source.id} failed its live availability check and was disabled (${error.message})`);
+          } catch (disableError) {
+            log(`Prowlarr ${source.id} failed its live availability check; could not disable it (${disableError.message})`);
+          }
+        } else {
+          log(`Prowlarr ${source.id} is still unavailable (${error.message})`);
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_HEALTH_CHECKS, queue.length) }, worker));
+}
+
+async function seedOne(plan, request, profileId, existing, source, unavailableThisRun) {
   const previous = plan.state.sources[source.id];
   let item = existing.find((row) => matches(row, source));
+  let tested = false;
+  if (previous === undefined && item) {
+    // A matching row that predates our setup is user-owned; leave it untouched and do not claim it.
+    plan.state.sources[source.id] = 'external';
+    save(plan);
+    return;
+  }
   if (previous === undefined && !item) {
-    // A disabled POST doesn't test a public website. Remember the assigned id before
-    // enabling so a failed PUT can be retried without duplicating or adopting a user row.
-    item = await request('indexer', 'POST', model(source, profileId));
+    const candidate = model(source, profileId);
+    try {
+      await request('indexer/test', 'POST', candidate);
+      tested = true;
+    } catch (error) {
+      unavailableThisRun.add(source.id);
+      throw new Error(`live availability check failed: ${error.message}`);
+    }
+    // A disabled POST does not test a public website. Only create it after its endpoint has passed
+    // Prowlarr's real indexer test, and remember the assigned id before enabling for safe retries.
+    item = await request('indexer', 'POST', candidate);
     if (!Number.isSafeInteger(item?.id) || item.id < 1) throw new Error('missing indexer id');
     plan.state.sources[source.id] = pendingFingerprint(item);
     save(plan);
@@ -118,34 +207,51 @@ async function seedOne(plan, request, profileId, existing, source) {
         field(item, 'baseUrl') !== source.baseUrl || (source.implementation === 'Cardigann' && field(item, 'definitionFile') !== source.id)) {
       throw new Error('unexpected provider settings; not enabling');
     }
+    if (!tested) {
+      try {
+        await request('indexer/test', 'POST', item);
+      } catch (error) {
+        unavailableThisRun.add(source.id);
+        plan.state.unavailable[source.id] = item.id;
+        save(plan);
+        throw new Error(`live availability check failed: ${error.message}`);
+      }
+    }
     await request(`indexer/${item.id}?forceSave=true`, 'PUT', { ...item, enable: true });
   }
+  delete plan.state.unavailable[source.id];
   plan.state.sources[source.id] = 'done';
   save(plan);
 }
 
 /** One broken definition must not abort the rest or prevent BookOrbit from starting. */
 export async function seedBookIndexers(plan, request, profileId, { log = () => {}, cancelled = () => false } = {}) {
-  if (!plan?.pending.length) return;
+  if (!plan?.sources.length && !plan?.pending.length) return;
   const until = Date.now() + 30_000;
+  const unavailableThisRun = new Set();
   for (let attempt = 1; attempt <= 3 && !cancelled(); attempt++) {
     try {
       const existing = await request('indexer');
       if (!Array.isArray(existing)) throw new Error('invalid indexer list');
-      for (const source of plan.pending) {
-        if (plan.state.sources[source.id] === 'done') continue;
-        if (cancelled()) return;
-        if (Date.now() >= until) {
-          log('Prowlarr book indexer setup timed out; will resume on next launch');
-          return;
+      if (attempt === 1 && plan.sources.length) await checkExistingSources(plan, request, existing, { log, cancelled, until });
+      const queue = plan.pending.filter(({ id }) =>
+        plan.state.sources[id] !== 'done' && plan.state.sources[id] !== 'external' && !unavailableThisRun.has(id));
+      const worker = async () => {
+        for (let source = queue.shift(); source !== undefined; source = queue.shift()) {
+          if (cancelled()) return;
+          if (Date.now() >= until) {
+            log('Prowlarr book indexer setup timed out; will resume on next launch');
+            return;
+          }
+          try {
+            await seedOne(plan, request, profileId, existing, source, unavailableThisRun);
+          } catch (error) {
+            log(`Prowlarr ${source.id} setup (attempt ${attempt}): ${error.message}`);
+          }
         }
-        try {
-          await seedOne(plan, request, profileId, existing, source);
-        } catch (error) {
-          log(`Prowlarr ${source.id} setup (attempt ${attempt}): ${error.message}`);
-        }
-      }
-      if (plan.pending.every(({ id }) => plan.state.sources[id] === 'done')) return;
+      };
+      await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_HEALTH_CHECKS, queue.length) }, worker));
+      if (plan.pending.every(({ id }) => plan.state.sources[id] === 'done' || plan.state.sources[id] === 'external')) return;
     } catch (error) {
       log(`Prowlarr indexer list (attempt ${attempt}): ${error.message}`);
     }
