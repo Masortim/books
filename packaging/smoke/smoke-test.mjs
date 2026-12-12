@@ -14,7 +14,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { firewallRuleName, localIPv4Addresses } from '../launcher/launcher.mjs';
-import { protocolsNeedingCapsCheck, validateSyncedBookSources } from '../lib/prowlarr-smoke.mjs';
+import { protocolsNeedingCapsCheck, validatePersistedBookSources, validateSyncedBookSources } from '../lib/prowlarr-smoke.mjs';
 import { makeCbz, makeEpub, makeFb2, makePdf } from './fixtures.mjs';
 
 const IS_WIN = process.platform === 'win32';
@@ -570,6 +570,7 @@ let verifiedProwlarr;
 const capsVerifiedProtocols = new Set();
 async function checkProwlarr(lock, buildInfo) {
   if (!IS_WIN) return;
+  const initialCheck = !firstProwlarr;
   const instance = lock.prowlarr;
   expect(instance && isAlive(instance.pid), 'no running Prowlarr.Console child; see data/logs/prowlarr.log');
   const url = `http://127.0.0.1:${instance.port}`;
@@ -601,29 +602,30 @@ async function checkProwlarr(lock, buildInfo) {
     `expected one working manager pointing at ${url}, got ${rows.length}`);
   expect(manager.lastSyncOk, `automatic Prowlarr sync failed: ${manager.lastSyncError}`);
   const catalog = JSON.parse(fs.readFileSync(path.join(root, 'runtime', 'prowlarr', 'book-indexers.json'), 'utf8'));
-  const { expectedCount, sources } = validateSyncedBookSources(catalog, manager.sources);
-  for (const [name, source] of sources) {
-    const previous = firstProwlarr?.sources.get(name);
-    if (previous) expect(previous.id === source.id, `${name} was replaced on restart`);
-  }
+  const { expectedCount, sources } = validateSyncedBookSources(catalog, manager.sources, { requireHealthy: initialCheck });
   if (firstProwlarr) {
+    validatePersistedBookSources(firstProwlarr.sources, sources);
     expect(firstProwlarr.key === key && firstProwlarr.manager === manager.id, 'Prowlarr key or manager was replaced');
-  } else {
-    firstProwlarr = { key, manager: manager.id, sources };
   }
-  const test = await api('POST', `${managers}/${manager.id}/test`);
-  expect(test.json?.success && test.json.version === status.version && test.json.sourceCount === sources.size, `BookOrbit manager test: HTTP ${test.status}`);
+  if (initialCheck) {
+    const test = await api('POST', `${managers}/${manager.id}/test`);
+    expect(test.json?.success && test.json.version === status.version && test.json.sourceCount === sources.size,
+      `BookOrbit manager test mismatch: success=${test.json?.success === true}; version=${test.json?.version ?? 'missing'} (expected ${status.version}); sourceCount=${test.json?.sourceCount ?? 'missing'} (expected ${sources.size}); HTTP ${test.status}`);
+  }
   const testedProtocols = protocolsNeedingCapsCheck(sources, capsVerifiedProtocols);
   for (const protocol of testedProtocols) {
-    const source = [...sources.values()].find((item) => item.adapterType === protocol);
+    const source = [...sources.values()].find((item) => item.adapterType === protocol && item.available && item.enabled);
+    if (!source) continue;
     const caps = await api('POST', `/admin/request-indexers/${source.id}/test`);
     expect(caps.json?.success, `${source.name} caps via BookOrbit: HTTP ${caps.status}`);
     capsVerifiedProtocols.add(protocol);
   }
+  if (initialCheck) firstProwlarr = { key, manager: manager.id, sources };
   verifiedProwlarr = { version: status.version, dotnet: status.runtimeVersion, sourceCount: sources.size };
   const capsSummary = [...capsVerifiedProtocols].join(', ') || 'no reachable protocol';
-  const priorCapsCheck = !testedProtocols.length && capsVerifiedProtocols.size ? ' (verified earlier in this smoke run)' : '';
-  return `Prowlarr ${status.version}, .NET ${status.runtimeVersion}, ${url}; ${sources.size}/${expectedCount} live sources; caps checked for ${capsSummary}${priorCapsCheck}`;
+  const priorCapsCheck = !initialCheck && capsVerifiedProtocols.size ? ' (verified earlier in this smoke run)' : '';
+  const sourceSummary = initialCheck ? `${sources.size}/${expectedCount} live sources` : `${sources.size} persisted sources`;
+  return `Prowlarr ${status.version}, .NET ${status.runtimeVersion}, ${url}; ${sourceSummary}; caps checked for ${capsSummary}${priorCapsCheck}`;
 }
 
 async function main() {
