@@ -10,7 +10,7 @@ import { prepareProwlarrData, prowlarrEnv, prowlarrMode, recoverBundledProwlarr 
 import { readPeImports } from '../lib/pe.mjs';
 import { latestProwlarrPins, prowlarrPin, dotnetPin, consoleChannel } from '../lib/prowlarr-sources.mjs';
 import { bookCatalog, prepareConsole } from '../lib/prowlarr.mjs';
-import { validateSyncedBookSources } from '../lib/prowlarr-smoke.mjs';
+import { protocolsNeedingCapsCheck, validateSyncedBookSources } from '../lib/prowlarr-smoke.mjs';
 import { readJson, writeJson } from '../lib/util.mjs';
 
 function scratch(t) {
@@ -180,6 +180,23 @@ test('book catalog is derived from checksum-pinned, public, anonymous HTTPS book
     assert.throws(() => bookCatalog(folder, { internetarchive: digest(changed) }), /public book definition/);
   }
   assert.throws(() => bookCatalog(folder, { '../escape': 'b'.repeat(64), internetarchive: digest(yaml) }), /Invalid Jackett/);
+});
+
+test('smoke tests live caps once per reachable protocol, not on every lifecycle restart', () => {
+  const sources = new Map([
+    ['BigFANGroup', { adapterType: 'torznab' }],
+    ['NZBIndex', { adapterType: 'newznab' }],
+  ]);
+  const verified = new Set();
+
+  assert.deepEqual(protocolsNeedingCapsCheck(sources, verified), ['torznab', 'newznab']);
+  verified.add('torznab');
+  assert.deepEqual(protocolsNeedingCapsCheck(sources, verified), ['newznab']);
+  verified.add('newznab');
+  assert.deepEqual(protocolsNeedingCapsCheck(sources, verified), []);
+
+  const torznabOnly = new Map([['BigFANGroup', { adapterType: 'torznab' }]]);
+  assert.deepEqual(protocolsNeedingCapsCheck(torznabOnly), ['torznab']);
 });
 
 test('smoke validation accepts a healthy subset and checks protocol and availability', () => {
