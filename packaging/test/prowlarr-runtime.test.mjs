@@ -10,6 +10,7 @@ import { prepareProwlarrData, prowlarrEnv, prowlarrMode, recoverBundledProwlarr 
 import { readPeImports } from '../lib/pe.mjs';
 import { latestProwlarrPins, prowlarrPin, dotnetPin, consoleChannel } from '../lib/prowlarr-sources.mjs';
 import { bookCatalog, prepareConsole } from '../lib/prowlarr.mjs';
+import { validateSyncedBookSources } from '../lib/prowlarr-smoke.mjs';
 import { readJson, writeJson } from '../lib/util.mjs';
 
 function scratch(t) {
@@ -179,6 +180,21 @@ test('book catalog is derived from checksum-pinned, public, anonymous HTTPS book
     assert.throws(() => bookCatalog(folder, { internetarchive: digest(changed) }), /public book definition/);
   }
   assert.throws(() => bookCatalog(folder, { '../escape': 'b'.repeat(64), internetarchive: digest(yaml) }), /Invalid Jackett/);
+});
+
+test('smoke validation accepts a healthy subset and checks protocol and availability', () => {
+  const catalog = [{ name: 'Internet Archive' }, { name: 'NoNaMe Club' }];
+  const rows = [
+    { id: 1, name: 'Internet Archive', available: true, enabled: true, adapterType: 'torznab' },
+    { id: 2, name: 'NZBIndex', available: true, enabled: true, adapterType: 'newznab' },
+  ];
+  const result = validateSyncedBookSources(catalog, rows);
+  assert.equal(result.expectedCount, 5);
+  assert.deepEqual([...result.sources.keys()], ['Internet Archive', 'NZBIndex']);
+  assert.throws(() => validateSyncedBookSources(catalog, []), /no reachable book sources/);
+  assert.throws(() => validateSyncedBookSources(catalog, [{ ...rows[0], available: false }]), /not imported and enabled/);
+  assert.throws(() => validateSyncedBookSources(catalog, [{ ...rows[0], adapterType: 'newznab' }]), /not imported and enabled/);
+  assert.throws(() => validateSyncedBookSources(catalog, [{ ...rows[0], name: 'Unknown' }]), /unexpected book source/);
 });
 
 function install(t, legacy = false) {

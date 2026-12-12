@@ -38,7 +38,7 @@ concurrency:
 jobs:
   build:
     name: Build, verify and smoke-test
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'windows-latest' }}
     timeout-minutes: 90
     env:
       # Both workflows can release the same BookOrbit version (a Prowlarr/.NET patch).
@@ -58,7 +58,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node packaging/update-upstream.mjs --prowlarr-only
 
+      # Pull requests use the short deterministic suite. The full Windows package and smoke test
+      # run once after merge (or on demand), rather than consuming Windows minutes for every PR push.
+      - name: Run packaging unit tests
+        if: github.event_name == 'pull_request'
+        run: node packaging/build.mjs --stage unit
+
       - name: Restore cached downloads and build results
+        if: github.event_name != 'pull_request'
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -73,17 +80,18 @@ jobs:
             portable-v1-
 
       - name: Build, verify and smoke-test the package
+        if: github.event_name != 'pull_request'
         run: node packaging/build.mjs
 
       - name: Publish the build report
-        if: always()
+        if: always() && github.event_name != 'pull_request'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPORT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: node packaging/ci-report.mjs
 
       - name: Save downloads and build results for the next run
-        if: always() && steps.cache.outputs.cache-hit != 'true' && hashFiles('.work/app/.complete') != '' && hashFiles('.work/runtime/.complete') != ''
+        if: always() && github.event_name != 'pull_request' && steps.cache.outputs.cache-hit != 'true' && hashFiles('.work/app/.complete') != '' && hashFiles('.work/runtime/.complete') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -104,5 +112,5 @@ jobs:
       # Pull requests publish nothing; this shows the release notes in the run summary and makes
       # sure the release step will have everything it needs after the merge.
       - name: Preview the release notes
-        if: success() && !((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish))
+        if: success() && github.event_name != 'pull_request' && !((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish))
         run: node packaging/release.mjs --dry-run
