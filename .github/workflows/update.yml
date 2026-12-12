@@ -7,7 +7,8 @@ name: Sync upstream BookOrbit release
 
 on:
   schedule:
-    - cron: '17 6 * * *'
+    # Weekly upstream scan avoids spending runner minutes on a no-change daily poll.
+    - cron: '17 6 * * 1'
   workflow_dispatch:
     inputs:
       upstream_tag:
@@ -19,11 +20,6 @@ on:
         required: false
         type: boolean
         default: true
-      force:
-        description: 'Rebuild and test even when sources.json already pins that release'
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -63,7 +59,7 @@ jobs:
       - name: Decide whether to build
         id: decide
         run: |
-          if [ "${{ steps.probe.outputs.update_available }}" = "true" ] || [ "${{ inputs.force }}" = "true" ]; then
+          if [ "${{ steps.probe.outputs.update_available }}" = "true" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_build=false" >> "$GITHUB_OUTPUT"
@@ -93,11 +89,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_TAG: ${{ inputs.upstream_tag }}
-          FORCE_SYNC: ${{ inputs.force }}
         run: |
           ARGS=()
           if [ -n "$TARGET_TAG" ]; then ARGS+=(--tag "$TARGET_TAG"); fi
-          if [ "$FORCE_SYNC" = "true" ]; then ARGS+=(--force); fi
           node packaging/update-upstream.mjs "${ARGS[@]}"
 
       - name: Restore cached downloads and runtime
@@ -144,7 +138,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if ! git diff --quiet packaging/sources.json; then
             git add packaging/sources.json
-            git commit -m "Pin BookOrbit ${{ steps.sync.outputs.latest_tag }}, Prowlarr ${{ steps.sync.outputs.prowlarr }} and .NET ${{ steps.sync.outputs.dotnet }}"
+            # This workflow already built and published this exact sources.json state.
+            # Prevent the resulting push from starting a duplicate portable.yml Windows build.
+            git commit -m "Pin BookOrbit ${{ steps.sync.outputs.latest_tag }}, Prowlarr ${{ steps.sync.outputs.prowlarr }} and .NET ${{ steps.sync.outputs.dotnet }} [skip ci]"
             git pull --rebase origin main
             git push origin HEAD:main
           fi
