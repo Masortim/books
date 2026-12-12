@@ -7,10 +7,11 @@ import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+import { prepareBookIndexers, seedBookIndexers } from './book-indexers.mjs';
+
 const dataDir = (root) => path.join(root, 'data', 'prowlarr');
 const executable = (root) => path.join(root, 'runtime', 'prowlarr', 'bin', 'Prowlarr.Console.exe');
 const baseUrl = (port) => `http://127.0.0.1:${port}`;
-const pending = (root) => path.join(dataDir(root), '.portable-indexer-pending');
 
 export function prowlarrMode(values, windows = process.platform === 'win32') {
   const url = values.get('PROWLARR_URL');
@@ -44,13 +45,6 @@ export function prepareProwlarrData(root, port) {
       '  <UpdateMechanism>External</UpdateMechanism>', '</Config>', '',
     ].join('\r\n'), { flag: 'wx', mode: 0o600 });
   }
-  if (!fs.existsSync(path.join(dir, 'prowlarr.db'))) {
-    const definitions = path.join(dir, 'Definitions');
-    fs.mkdirSync(definitions, { recursive: true });
-    const target = path.join(definitions, 'internetarchive.yml');
-    if (!fs.existsSync(target)) fs.copyFileSync(path.join(root, 'runtime', 'prowlarr', 'internetarchive.yml'), target);
-    fs.writeFileSync(pending(root), 'internetarchive\n');
-  }
   return readKey(root);
 }
 
@@ -80,23 +74,6 @@ async function api(port, apiKey, route, method = 'GET', body) {
     throw new Error(`Prowlarr ${method} ${route}: HTTP ${response.status}`);
   }
   return response.json();
-}
-
-/** Seed once through the public API. Saving disabled, then enabling without a
- * live search keeps initial setup independent of archive.org availability. */
-export async function seedInternetArchive(root, request, profileId) {
-  if (!fs.existsSync(pending(root))) return;
-  const indexers = await request('indexer');
-  let item = indexers.find((entry) => entry.definitionName === 'internetarchive');
-  if (!indexers.length) {
-    item = await request('indexer', 'POST', {
-      name: 'Internet Archive', implementation: 'Cardigann', configContract: 'CardigannSettings',
-      appProfileId: profileId, priority: 25, enable: false, protocol: 'torrent', privacy: 'public',
-      fields: [{ name: 'definitionFile', value: 'internetarchive' }, { name: 'baseUrl', value: 'https://archive.org/' }],
-    });
-  }
-  if (item && !item.enable) await request(`indexer/${item.id}?forceSave=true`, 'PUT', { ...item, enable: true });
-  fs.unlinkSync(pending(root)); // a user removing or disabling it later has the last word
 }
 
 // Upstream adds an explicit inheritable Everyone/Modify ACE on Windows. Remove
@@ -220,8 +197,14 @@ function tcpListening(port) {
   });
 }
 
-export async function startProwlarr({ root, port, logFile, log = () => {}, onSpawn, cancelled, recorded } = {}) {
+export async function startProwlarr({ root, port, logFile, log = () => {}, onSpawn, cancelled = () => false, recorded, bookIndexers = 'all' } = {}) {
   const apiKey = prepareProwlarrData(root, port);
+  let plan;
+  try {
+    plan = prepareBookIndexers(root, bookIndexers, log);
+  } catch (error) {
+    log(`Prowlarr book definitions: ${error.message}`);
+  }
   const recovery = await recoverBundledProwlarr({ root, recorded, log });
   if (recovery.mode === 'attach') {
     const instance = recovery.instance;
@@ -230,17 +213,7 @@ export async function startProwlarr({ root, port, logFile, log = () => {}, onSpa
     try {
       const status = await request('system/status');
       const profiles = await request('appprofile');
-      if (profiles?.[0]?.id) {
-        for (let attempt = 1; attempt <= 3 && !cancelled(); attempt++) {
-          try {
-            await seedInternetArchive(root, request, profiles[0].id);
-            break;
-          } catch (error) {
-            log(`Internet Archive setup (attempt ${attempt}): ${error.message}`);
-            if (attempt < 3) await sleep(750);
-          }
-        }
-      }
+      if (profiles?.[0]?.id) await seedBookIndexers(plan, request, profiles[0].id, { log, cancelled });
       log(`Prowlarr ${status.version}, .NET ${status.runtimeVersion} ready on ${baseUrl(instance.port)} (reused)`);
     } catch (error) {
       log(`reused Prowlarr health check failed: ${error?.message ?? error}`);
@@ -281,17 +254,7 @@ export async function startProwlarr({ root, port, logFile, log = () => {}, onSpa
         throw new Error('Unexpected instance on the Prowlarr port');
       }
       removeSharedAccess(root, log);
-      // Definition updates can briefly overlap initial setup. Never stop a healthy
-      // manager because a single optional source could not be initialized.
-      for (let attempt = 1; attempt <= 3 && !cancelled(); attempt++) {
-        try {
-          await seedInternetArchive(root, request, profiles[0].id);
-          break;
-        } catch (error) {
-          log(`Internet Archive setup (attempt ${attempt}): ${error.message}`);
-          if (attempt < 3) await sleep(750);
-        }
-      }
+      await seedBookIndexers(plan, request, profiles[0].id, { log, cancelled });
       log(`Prowlarr ${status.version}, .NET ${status.runtimeVersion} ready on ${baseUrl(port)}`);
       return { prowlarrUrl: baseUrl(port), prowlarrApiKey: apiKey, prowlarrAllowPrivate: true };
     }

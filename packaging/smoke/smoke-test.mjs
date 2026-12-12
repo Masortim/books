@@ -43,7 +43,8 @@ const RUSSIAN_TITLES = {
   'web interface is served': 'Веб-интерфейс открывается',
   'health endpoint reports the database as up': 'Сервер сообщает, что база данных работает',
   'administrator setup requires the setup token': 'Учётную запись администратора нельзя создать без кода установки',
-  'bundled Prowlarr runs on private .NET and syncs Internet Archive': 'Встроенный Prowlarr работает на комплектном .NET, BookOrbit видит и проверяет Internet Archive',
+  'bundled Prowlarr runs on private .NET and syncs Torznab and Newznab': 'Встроенный Prowlarr работает на комплектном .NET, BookOrbit импортирует книжные источники и проверяет Torznab и Newznab',
+  'prebundled open indexers load and expose their signed update channels': 'Загружаются плагины прямой загрузки книг с подписанными обновлениями',
   'reported version matches the build': 'Версия в программе совпадает с версией сборки',
   'folder picker can browse to the book folder': 'В выборе папки видны диск и папка с книгами',
   'folder picker lists every local drive and browses another drive': 'В выборе папки видны все диски компьютера, открывается другой диск',
@@ -561,7 +562,7 @@ function imageKind(bytes) {
 const credentials = { username: 'admin', password: 'Sm0ke-Test!Passw0rd' };
 
 // Validate the real processes, not just the presence of an archive or a database row.
-// t=caps goes through BookOrbit's Torznab adapter without depending on a public website.
+// t=caps goes through BookOrbit's Torznab and Newznab adapters without depending on a public website.
 let firstProwlarr;
 let verifiedProwlarr;
 async function checkProwlarr(lock, buildInfo) {
@@ -596,19 +597,29 @@ async function checkProwlarr(lock, buildInfo) {
   expect(rows.length === 1 && manager.enabled && manager.hasCredential && manager.baseUrl === url && manager.allowPrivateAddress,
     `expected one working manager pointing at ${url}, got ${rows.length}`);
   expect(manager.lastSyncOk, `automatic Prowlarr sync failed: ${manager.lastSyncError}`);
-  const source = manager.sources.find((item) => item.name === 'Internet Archive');
-  expect(manager.sources.length === 1 && source?.available && source.enabled && source.adapterType === 'torznab', 'Internet Archive not imported and enabled');
+  const catalog = JSON.parse(fs.readFileSync(path.join(root, 'runtime', 'prowlarr', 'book-indexers.json'), 'utf8'));
+  const expected = [...catalog.map(({ name }) => name), 'Knaben', 'Anidex', 'NZBIndex'];
+  expect(manager.sources.length === expected.length, `expected ${expected.length} book sources, got ${manager.sources.length}`);
+  const sources = new Map(manager.sources.map((item) => [item.name, item]));
+  for (const name of expected) {
+    const source = sources.get(name);
+    const type = name === 'NZBIndex' ? 'newznab' : 'torznab';
+    expect(source?.available && source.enabled && source.adapterType === type, `${name} not imported and enabled as ${type}`);
+    if (firstProwlarr) expect(firstProwlarr.sources.get(name)?.id === source.id, `${name} was replaced on restart`);
+  }
   if (firstProwlarr) {
-    expect(firstProwlarr.key === key && firstProwlarr.manager === manager.id && firstProwlarr.source === source.id, 'Prowlarr key, manager or source was replaced');
+    expect(firstProwlarr.key === key && firstProwlarr.manager === manager.id, 'Prowlarr key or manager was replaced');
   } else {
-    firstProwlarr = { key, manager: manager.id, source: source.id };
+    firstProwlarr = { key, manager: manager.id, sources };
   }
   const test = await api('POST', `${managers}/${manager.id}/test`);
-  expect(test.json?.success && test.json.version === status.version && test.json.sourceCount === 1, `BookOrbit manager test: HTTP ${test.status}`);
-  const caps = await api('POST', `/admin/request-indexers/${source.id}/test`);
-  expect(caps.json?.success, `Torznab caps via BookOrbit: HTTP ${caps.status}`);
-  verifiedProwlarr = { version: status.version, dotnet: status.runtimeVersion };
-  return `Prowlarr ${status.version}, .NET ${status.runtimeVersion}, ${url}; manager test and Torznab caps OK`;
+  expect(test.json?.success && test.json.version === status.version && test.json.sourceCount === expected.length, `BookOrbit manager test: HTTP ${test.status}`);
+  for (const name of ['Internet Archive', 'NoNaMe Club', 'EBookBay', 'NZBIndex']) {
+    const caps = await api('POST', `/admin/request-indexers/${sources.get(name).id}/test`);
+    expect(caps.json?.success, `${name} caps via BookOrbit: HTTP ${caps.status}`);
+  }
+  verifiedProwlarr = { version: status.version, dotnet: status.runtimeVersion, sourceCount: sources.size };
+  return `Prowlarr ${status.version}, .NET ${status.runtimeVersion}, ${url}; ${sources.size} sources; Torznab and Newznab caps OK`;
 }
 
 async function main() {
@@ -676,7 +687,7 @@ async function main() {
   });
   if (!token) throw new Error('setup failed; the remaining checks cannot run');
 
-  if (IS_WIN) await check('bundled Prowlarr runs on private .NET and syncs Internet Archive', () => checkProwlarr(first.lock, buildInfo));
+  if (IS_WIN) await check('bundled Prowlarr runs on private .NET and syncs Torznab and Newznab', () => checkProwlarr(first.lock, buildInfo));
 
   await check('prebundled open indexers load and expose their signed update channels', async () => {
     const bundled = buildInfo.openPlugins?.plugins ?? [];
@@ -694,6 +705,17 @@ async function main() {
       const entrypoint = path.join(root, 'data', 'app', 'plugins', 'indexers', plugin.type, 'index.mjs');
       const actual = crypto.createHash('sha256').update(fs.readFileSync(entrypoint)).digest('hex');
       expect(actual === plugin.sha256, `${plugin.type} bytes in data/app do not match the release manifest`);
+    }
+    for (const type of ['annas-archive', 'libgen', 'zlibrary']) {
+      const adapter = adapters.get(type);
+      expect(adapter?.delivery === 'file' && adapter.mediaKinds.includes('ebook'), `${type} not usable for direct ebook downloads`);
+      expect(adapter.requiresCredential === (type === 'zlibrary'), `unexpected credential policy: ${type}`);
+    }
+    // Creation uses BookOrbit's DNS/SSRF checks, so a particular domain need not resolve on CI.
+    const configured = await api('GET', '/admin/request-indexers');
+    expect(configured.status === 200 && Array.isArray(configured.json?.indexers), 'cannot list direct book sources');
+    for (const row of configured.json.indexers) {
+      expect(row.adapterType !== 'zlibrary' && !row.hasCredential && !row.allowPrivateAddress, `unsafe default for ${row.name}`);
     }
     return `${bundled.map((plugin) => `${plugin.label} ${plugin.version}`).join(', ')} loaded with update channels enabled`;
   });

@@ -17,16 +17,27 @@ export function renderReadme(info) {
     component('Poppler') && 'Poppler',
     hasDjvu && 'DjVuLibre',
   ].filter(Boolean);
-  const pluginNames = (info.openPlugins?.plugins ?? []).map((plugin) => plugin.label).filter(Boolean).join(' и ');
-  const pluginNamesEnglish = (info.openPlugins?.plugins ?? []).map((plugin) => plugin.label).filter(Boolean).join(', ');
+  const pluginNames = (info.openPlugins?.plugins ?? []).map((plugin) => plugin.label).filter(Boolean).join(', ');
   const prowlarrSection = component('Prowlarr') ? `
 
 ВСТРОЕННЫЙ PROWLARR
 ${rule('-')}
 Prowlarr запускается и останавливается вместе с BookOrbit. Устанавливать .NET,
-вводить URL или копировать ключ API не нужно. При первом запуске BookOrbit
-подключает менеджер Prowlarr и источник Internet Archive (Torznab). Поиск
-требует доступа в интернет. Prowlarr не заменяет торрент-клиент.
+вводить URL или копировать ключ API не нужно. При первом запуске и обновлении
+лаунчер предлагает Prowlarr проверенный набор открытых книжных источников:
+Internet Archive, NoNaMe Club, BigFANGroup, MegaPeer, torrent.by, EBookBay,
+Knaben и другие (Torznab), NZBIndex (Newznab/Usenet). Отключённые источники
+не включаются заново, удалённые не восстанавливаются. Для скачивания в
+«Запросы → Клиенты для загрузки» настройте торрент-клиент или NZB-клиент с
+доступом к Usenet. Для поиска нужен интернет.
+
+Активные источники получают поисковый запрос (название, автор или ISBN).
+До первого запуска этой версии можно задать в data\\config.env:
+  PORTABLE_BOOK_INDEXERS=all   весь набор сборки (по умолчанию)
+  PORTABLE_BOOK_INDEXERS=core  основные восемь и прямые плагины без входа
+  PORTABLE_BOOK_INDEXERS=0     не создавать источники автоматически
+Выберите только одну строку. Уже добавленные источники отключайте в настройках.
+Параметр влияет на добавление прямых источников и на встроенный Prowlarr.
 
 Адрес Prowlarr виден в окне запуска и по команде Start-BookOrbit.cmd --status.
 Обычно это http://127.0.0.1:9696, при занятом порте выбирается свободный.
@@ -52,8 +63,25 @@ Prowlarr, не задавайте URL и API-ключ и добавьте PROWLA
   const pluginSection = pluginNames
     ? `
 
-В портативную сборку заранее включены индексаторы ${pluginNames}. При первом запуске они
-копируются в data\\app\\plugins\\indexers. Подписанные обновления плагинов BookOrbit остаются
+ПОИСК И СКАЧИВАНИЕ КНИГ
+${rule('-')}
+Плагины прямой загрузки: ${pluginNames}.
+Они работают внутри сервера BookOrbit с его правами и не требуют торрент-клиента.
+После проверки адресов создаются источники без обязательного входа. При сбое DNS
+попытка повторится при следующем запуске. LibriVox ищет только аудиокниги.
+
+Откройте «Настройки → Система → Запросы → Источники → Плагины». Для Z-Library
+нажмите «Настроить», укажите доверенный HTTPS-адрес API и ID сессии своего
+аккаунта (remix_userid:remix_userkey). Не делитесь этими данными. Для Anna’s
+Archive ключ участника необязателен: без него файл ищется в Library Genesis.
+Перед вводом ключа проверьте адрес источника и дополнительные зеркала.
+
+Если длинное название не даёт подходящих результатов, BookOrbit дополнительно
+пробует основную фразу без подзаголовка и автора. Язык и вид книги сохраняются.
+Наличие издания, доступность сайтов, лимиты и наличие раздающих не зависят от
+BookOrbit. При HTTP 429 подождите. Скачивайте только разрешённые вам материалы.
+
+Файлы плагинов хранятся в data\\app\\plugins\\indexers. Подписанные обновления BookOrbit остаются
 доступны. При обновлении портативной сборки нетронутые встроенные файлы плагинов могут
 обновиться; установленные, изменённые или обновлённые пользователем плагины и удалённые
 плагины не перезаписываются и не устанавливаются повторно.`
@@ -295,10 +323,14 @@ app\\patches, see ADDITIONAL_TERMS.md.
    run Update-BookOrbit.cmd (or Start-BookOrbit.cmd --update [zip]).
    If the build repository is private, set GH_TOKEN (a token with access to it)
    before starting; otherwise the update check is skipped.
-${pluginNamesEnglish ? `\nBundled indexers: ${pluginNamesEnglish}. Their signed BookOrbit update channels remain enabled; user-installed, changed, or updated plugins are preserved across portable upgrades.` : ''}
+${pluginNames ? `\nBundled indexers: ${pluginNames}. Their signed BookOrbit update channels remain enabled; user-installed, changed, or updated plugins are preserved across portable upgrades.` : ''}
 
-${component('Prowlarr') ? `Prowlarr and its private .NET runtime start automatically. The Internet Archive
-indexer is imported on first run. The UI is local only (normally 127.0.0.1:9696).
+${component('Prowlarr') ? `Prowlarr and its private .NET runtime start automatically. Public Torznab and
+Newznab book sources are imported once. Configure a torrent or Usenet client to
+download from these sources. Z-Library is a separate BookOrbit plugin and needs
+a trusted HTTPS API origin and your account. Use PORTABLE_BOOK_INDEXERS=core
+for fewer defaults or 0 for no automatic source setup before first launch.
+The Prowlarr UI is local only (normally 127.0.0.1:9696).
 Data and API key: data\\prowlarr. Use Update-BookOrbit.cmd for the whole package.
 Only set PROWLARR_URL and PROWLARR_API_KEY to use an external server instead.
 ` : ''}All data lives in the data folder; settings are in data\\config.env.
@@ -365,7 +397,8 @@ export function renderNotices(info, npmPackages) {
     'Changes:  Patched so the folder picker and library folder rules accept folders on any local',
     '          Windows drive (reached via per-drive junctions in LIBRARY_BROWSE_ROOT and stored',
     '          by canonical real path), and so the web client handles Windows drive paths.',
-    '          Also includes portable updates, Windows plugin loading and automatic Prowlarr sync.',
+    '          Also includes portable updates, Windows plugin loading, automatic Prowlarr sync,',
+    '          direct book source setup and a long-title search fallback.',
     ...(patchFiles.length > 0 ? [`Patches:  ${patchFiles.join(', ')}`] : []),
     '          Files that only matter to developers (source maps, type declarations) were left out.',
     'The launcher in runtime\\launcher and the batch files are a separate work that starts',
@@ -384,6 +417,10 @@ export function renderNotices(info, npmPackages) {
     );
     for (const plugin of info.openPlugins.plugins) {
       lines.push(`  ${plugin.label} (${plugin.type}) ${plugin.version}`, `    SHA-256: ${plugin.sha256}`);
+    }
+    for (const { repository, commit, types, files } of info.openPlugins.publishers ?? []) {
+      lines.push(`Source (${types.join(', ')}): ${repository}/tree/${commit}`);
+      for (const { file } of files) lines.push(`  MIT licence / notices: licenses/${file}`);
     }
     lines.push('The signed plugin update channels remain in each bundled entrypoint.', '');
   }

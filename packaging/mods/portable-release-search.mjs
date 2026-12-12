@@ -1,0 +1,143 @@
+// Preserve BookOrbit's ISBN / full title attempts, filters, request lock and timeouts.
+import { addImport, editSource, readSource, replaceOnce, writeStandaloneFile } from './helpers.mjs';
+
+const MOD_ID = 'portable-release-search';
+const DIR = 'server/src/modules/book-request/indexers';
+const SERVICE = `${DIR}/indexer-search.service.ts`;
+const SCORING = `${DIR}/release-scoring.ts`;
+const HELPER = `${DIR}/portable-book-title.ts`;
+
+const TITLE_TS = String.raw`
+import type { ReleaseQuery } from './indexer-adapter';
+import { buildSearchText } from './search-text';
+
+// Metadata often combines a short heading, the actual title, and a sentence of
+// marketing copy. Never retry with just a generic one-word heading or a number.
+export function portableBookTitle(query: ReleaseQuery): string | undefined {
+  if (query.mediaKind !== 'ebook') return;
+  const full = buildSearchText({ ...query, author: null });
+  if (full.split(/\s+/u).length < 6) return;
+  const [head, subject] = full.split(/:\s+/u, 2);
+  const main = subject && !head.includes(' ') ? subject : head;
+  const title = main.split(/[.!?]\s+|\s+[-–—]\s+/u, 1)[0].trim();
+  if (title === full || title.length < 12 || title.split(/\s+/u).length < 3) return;
+  if ((title.match(/\p{L}{3,}/gu) ?? []).length < 2) return;
+  return title;
+}
+`;
+
+const FALLBACK_TS = `      // One bounded retry on a miss, including a page of entirely unusable releases.
+      // A transport error (including a rate limit) goes straight to the existing catch.
+      const shorter = portableBookTitle(query);
+      if (shorter && !deadline.aborted && releases.every((candidate) => rejectRelease(candidate, query) !== null)) {
+        indexerScopedQuery = { ...query, title: shorter, author: null, isbn13: null, isbn13s: [] };
+        indexerQuery = { kind: 'titleAuthor', value: shorter };
+        const extra = await withDeadline(
+          adapter.search(indexerScopedQuery, config, deadline),
+          deadline,
+          () => new IndexerSearchException('timeout', config.name + ' did not answer in time'),
+        );
+        releases = releases.concat(extra);
+      }
+`;
+
+const TEST_TS = `
+import { emptyReleaseProfiles } from '@bookorbit/types';
+import type { BookRequestRow } from '../../../db/schema';
+import { IndexerSearchException, type ReleaseQuery } from './indexer-adapter';
+import { IndexerOperationLock } from './indexer-operation-lock';
+import { IndexerSearchService } from './indexer-search.service';
+import { portableBookTitle } from './portable-book-title';
+
+const title = 'Самоучитель: своя нейросеть с нуля. Для тех, кто вчера купил компьютер';
+const request = { id: 42, title, authors: ['Александр Сивичев'], language: 'ru', mediaKind: 'ebook' } as BookRequestRow;
+const candidate = { indexerId: 1, title, guid: 'ru', format: 'fb2', language: 'ru', seeders: null, sizeBytes: null };
+
+function makeService(search: ReturnType<typeof vi.fn>, priorities: (number | null)[] = [15]) {
+  const configs = priorities.map((managerPriority, i) => ({
+    id: i + 1, adapterType: 'torznab', name: 'Books', disabledMediaKinds: [], categories: { ebook: [7020] },
+    managerId: managerPriority == null ? null : 1, managerPriority, perIndexerTimeoutSeconds: 10, overallSearchBudgetSeconds: 30,
+  }));
+  const indexers = {
+    resolveEnabledConfigs: async () => configs, resolveConfig: async (id: number) => configs[id - 1],
+    countSources: async () => ({ configured: configs.length, enabled: configs.length }), recordSearchOutcomes: async () => {},
+  };
+  const registry = { find: () => ({ mediaKinds: ['ebook'], search }), seedsBack: () => true, delivery: () => 'torrent' };
+  const automation = { get: async () => ({ profiles: emptyReleaseProfiles() }) };
+  return new IndexerSearchService(indexers as never, registry as never, automation as never, new IndexerOperationLock());
+}
+
+it('retries the distinctive Russian title on a miss, without dropping languages, formats, categories or the deadline', async () => {
+  const search = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValue([
+    candidate, { ...candidate, guid: 'audio', format: 'mp3' }, { ...candidate, guid: 'en', language: 'en' }, { ...candidate, guid: 'dead', seeders: 0 },
+  ]);
+  const service = makeService(search);
+  const result = await service.search(request);
+  expect(search.mock.calls.map(([q]) => [q.title, q.author])).toEqual([
+    [title, 'Александр Сивичев'], [title, null], ['своя нейросеть с нуля', null],
+  ]);
+  expect(search.mock.calls[2][0]).toMatchObject({ mediaKind: 'ebook', language: 'ru', isbn13: null, isbn13s: [] });
+  expect(search.mock.calls[2][1].categories.ebook).toEqual([7020]);
+  expect(search.mock.calls[2][2]).toBe(search.mock.calls[0][2]);
+  expect(result.criteria.title).toBe(title);
+  expect(result.indexers[0]).toMatchObject({ query: { value: 'своя нейросеть с нуля' }, count: 1, filtered: 3 });
+  expect(service.find(request.id, 1, 'ru')).toMatchObject(candidate);
+});
+
+it('can recover from entirely filtered hits, but never retries a throttle or a usable result', async () => {
+  const filtered = vi.fn().mockResolvedValueOnce([{ ...candidate, language: 'en' }]).mockResolvedValue([candidate]);
+  expect((await makeService(filtered).search(request)).releases).toHaveLength(1);
+  expect(filtered).toHaveBeenCalledTimes(2);
+  const throttled = vi.fn().mockRejectedValue(new IndexerSearchException('throttled', '429'));
+  expect((await makeService(throttled).search(request)).indexers[0]?.failure).toBe('throttled');
+  expect(throttled).toHaveBeenCalledTimes(1);
+  const match = vi.fn().mockResolvedValue([candidate]);
+  await makeService(match).search(request);
+  expect(match).toHaveBeenCalledTimes(1);
+});
+
+it('starts unmanaged and priority sources first when queued, without reordering the picker', async () => {
+  const search = vi.fn().mockResolvedValue([candidate]);
+  const result = await makeService(search, [35, 15, null, 15]).search(request);
+  expect(search.mock.calls.map(([, config]) => config.id)).toEqual([3, 2, 4, 1]);
+  expect(result.indexers.map((status) => status.indexerId)).toEqual([1, 2, 3, 4]);
+});
+
+it('does not invent a broad fallback for short, single-clause or audio titles', () => {
+  for (const text of ['Dune', 'Один. Два три четыре пять шесть', 'Книга о том как написать программу']) {
+    expect(portableBookTitle({ title: text, mediaKind: 'ebook' } as ReleaseQuery)).toBeUndefined();
+  }
+  expect(portableBookTitle({ title, mediaKind: 'audiobook' } as ReleaseQuery)).toBeUndefined();
+});
+`;
+
+export const portableReleaseSearchMod = {
+  id: MOD_ID,
+  description: 'Prioritize direct and high-priority book sources and retry long ebook titles without subtitles.',
+  apply(srcDir) {
+    writeStandaloneFile(srcDir, HELPER, TITLE_TS, { modId: MOD_ID });
+    writeStandaloneFile(srcDir, `${DIR}/portable-release-search.test.ts`, TEST_TS, { modId: MOD_ID });
+    // The hard filters read exactly these two fields, shared by ReleaseQuery and ScoringRequest.
+    const signature = "function rejectRelease(candidate: ReleaseCandidate, request: Pick<ScoringRequest, 'mediaKind' | 'language'>)";
+    editSource(srcDir, SCORING, (source) => replaceOnce(source,
+      'function rejectRelease(candidate: ReleaseCandidate, request: ScoringRequest)', signature,
+      { modId: MOD_ID, file: SCORING, marker: signature }));
+    editSource(srcDir, SERVICE, (source) => {
+      let next = addImport(source, "import { portableBookTitle } from './portable-book-title';");
+      // Prowlarr returns rows alphabetically. Keep a large catalog from starving
+      // direct downloads and priority trackers within the shared manager budget.
+      const order = 'if (queue.length > MAX_CONCURRENT_SEARCHES) queue.sort((a, b) => (a.managerPriority ?? 0) - (b.managerPriority ?? 0));';
+      next = replaceOnce(next, 'const queue = [...configs];', `const queue = [...configs];\n    ${order}`,
+        { modId: MOD_ID, file: SERVICE, marker: order });
+      return replaceOnce(next, /^      if \(releases\.length === 0 && config\.autoExpandCategories\b/m,
+        (anchor) => FALLBACK_TS + anchor, { modId: MOD_ID, file: SERVICE, marker: 'const shorter = portableBookTitle(query);' });
+    });
+  },
+  verify(srcDir) {
+    const { text } = readSource(srcDir, SERVICE);
+    if (!text.includes('const shorter = portableBookTitle(query);') || !text.includes('a.managerPriority ?? 0') ||
+        !readSource(srcDir, HELPER).text.includes('export function portableBookTitle')) {
+      throw new Error(`[mod:${MOD_ID}] Portable release search is missing`);
+    }
+  },
+};

@@ -9,6 +9,7 @@ mkdir "%UPD_DIR%" >nul 2>&1
 copy /y "%~dp0runtime\node\node.exe" "%UPD_DIR%\node.exe" >nul
 copy /y "%~dp0runtime\launcher\launcher.mjs" "%UPD_DIR%\launcher.mjs" >nul
 copy /y "%~dp0runtime\launcher\prowlarr.mjs" "%UPD_DIR%\prowlarr.mjs" >nul
+copy /y "%~dp0runtime\launcher\book-indexers.mjs" "%UPD_DIR%\book-indexers.mjs" >nul
 if not exist "%UPD_DIR%\node.exe" goto copyfailed
 set "NODE_USE_SYSTEM_CA=1"
 rem Single physical line ending with exit /b so cmd.exe never re-reads this file after it is updated on disk.

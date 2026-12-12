@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { prepareProwlarrData, prowlarrEnv, prowlarrMode, seedInternetArchive, recoverBundledProwlarr } from '../launcher/prowlarr.mjs';
+import { bookIndexerMode, prepareBookIndexers, seedBookIndexers } from '../launcher/book-indexers.mjs';
+import { prepareProwlarrData, prowlarrEnv, prowlarrMode, recoverBundledProwlarr } from '../launcher/prowlarr.mjs';
 import { readPeImports } from '../lib/pe.mjs';
 import { latestProwlarrPins, prowlarrPin, dotnetPin, consoleChannel } from '../lib/prowlarr-sources.mjs';
-import { prepareConsole } from '../lib/prowlarr.mjs';
+import { bookCatalog, prepareConsole } from '../lib/prowlarr.mjs';
 import { readJson, writeJson } from '../lib/util.mjs';
 
 function scratch(t) {
@@ -155,52 +157,172 @@ test('Prowlarr environment is isolated from inherited credentials, bind addresse
   for (const key of ['DOTNET_ROLL_FORWARD', 'GH_TOKEN', 'HOST', 'JWT_SECRET']) assert.ok(!(key in env));
 });
 
-function freshInstall(t) {
+const digest = (value) => createHash('sha256').update(value).digest('hex');
+const definition = (id, name) => [
+  '---', `id: ${id}`, `name: ${name}`, 'type: public', 'links:', '  # first mirror', `  - https://${id}.example.org/`,
+  'caps:', '  modes:', '    search: [q]', '    book-search: [q]', 'settings: []', '',
+].join('\n');
+
+test('book catalog is derived from checksum-pinned, public, anonymous HTTPS book definitions', (t) => {
+  const folder = scratch(t);
+  const file = path.join(folder, 'internetarchive.yml');
+  const yaml = definition('internetarchive', 'Internet Archive');
+  fs.writeFileSync(file, yaml);
+  assert.throws(() => bookCatalog(folder, { internetarchive: 'a'.repeat(64) }), /checksum/);
+  for (const bad of ['public', 'https:', '    search:', 'book-search:', 'id: internetarchive', 'settings:']) {
+    const changed = yaml.replace(bad, 'other');
+    fs.writeFileSync(file, changed);
+    assert.throws(() => bookCatalog(folder, { internetarchive: digest(changed) }), /public book definition/);
+  }
+  for (const changed of [yaml + 'login:\n', yaml.replace('settings: []', 'settings:\n  - name: password')]) {
+    fs.writeFileSync(file, changed);
+    assert.throws(() => bookCatalog(folder, { internetarchive: digest(changed) }), /public book definition/);
+  }
+  assert.throws(() => bookCatalog(folder, { '../escape': 'b'.repeat(64), internetarchive: digest(yaml) }), /Invalid Jackett/);
+});
+
+function install(t, legacy = false) {
   const root = scratch(t);
   const dir = path.join(root, 'runtime', 'prowlarr');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'internetarchive.yml'), 'id: internetarchive');
+  const pins = {};
+  for (const [id, name] of [['internetarchive', 'Internet Archive'], ['noname-club', 'NoNaMe Club'], ['extra', 'Extra']]) {
+    const yaml = definition(id, name);
+    pins[id] = digest(yaml);
+    fs.writeFileSync(path.join(dir, `${id}.yml`), yaml);
+  }
+  writeJson(path.join(dir, 'book-indexers.json'), bookCatalog(dir, pins));
   const key = prepareProwlarrData(root, 9696);
   const data = path.join(root, 'data', 'prowlarr');
-  fs.writeFileSync(path.join(data, 'prowlarr.db'), '');
-  return { root, key, data };
+  const db = path.join(data, 'prowlarr.db');
+  if (legacy) fs.writeFileSync(db, '');
+  return { root, dir, key, data, db };
 }
 
-test('first start seeds a local key and one public source; later starts respect edits and deletions', async (t) => {
-  const { root, key, data } = freshInstall(t);
+function fakeProwlarr(rows = []) {
+  const calls = [];
+  const request = (route, method = 'GET', body) => {
+    calls.push([route, method, body]);
+    if (method === 'GET') return [...rows];
+    if (method === 'POST') {
+      const definitionName = body.fields.find((field) => field.name === 'definitionFile')?.value ?? body.name;
+      const row = { ...body, id: 100 + rows.length, definitionName };
+      rows.push(row);
+      return row;
+    }
+    rows[rows.findIndex((row) => row.id === body.id)] = body;
+    return body;
+  };
+  return { calls, request, rows };
+}
+
+test('first launch enables multiple Torznab and Usenet sources without a live tracker test; restarts respect deletions', async (t) => {
+  const { root, key, data, db } = install(t);
   assert.match(key, /^[0-9a-f]{32}$/);
-  assert.notEqual(key, freshInstall(t).key);
+  assert.notEqual(key, install(t).key);
   const xml = path.join(data, 'config.xml');
   const config = fs.readFileSync(xml, 'utf8');
   assert.match(config, /<BindAddress>127\.0\.0\.1<\/BindAddress>/);
-  assert.equal(fs.readFileSync(path.join(data, 'Definitions', 'internetarchive.yml'), 'utf8'), 'id: internetarchive');
-  const calls = [];
-  await seedInternetArchive(root, (route, method, body) => {
-    calls.push([route, method]);
-    if (!method) return [];
+  const plan = prepareBookIndexers(root);
+  fs.writeFileSync(db, '');
+  assert.match(fs.readFileSync(path.join(data, 'Definitions', 'noname-club.yml'), 'utf8'), /id: noname-club/);
+  const { calls, request, rows } = fakeProwlarr();
+  await seedBookIndexers(plan, request, 9);
+  assert.deepEqual(rows.map((row) => row.name), ['Internet Archive', 'NoNaMe Club', 'NZBIndex', 'Knaben', 'Extra', 'Anidex']);
+  assert.equal(calls.length, rows.length * 2 + 1);
+  for (const [route, method, body] of calls.slice(1)) {
     assert.equal(body.appProfileId, 9);
-    if (method === 'POST') {
-      assert.equal(body.enable, false);
-      return { ...body, id: 17 };
-    }
-    assert.equal(body.enable, true);
-  }, 9);
-  assert.deepEqual(calls, [['indexer', undefined], ['indexer', 'POST'], ['indexer/17?forceSave=true', 'PUT']]);
+    assert.equal(body.privacy, 'public');
+    assert.equal(body.enable, method === 'PUT');
+    assert.equal(route, method === 'PUT' ? `indexer/${body.id}?forceSave=true` : 'indexer');
+    assert.ok(body.fields.every((field) => ['definitionFile', 'baseUrl'].includes(field.name)));
+  }
+  assert.ok(rows.every((row) => row.enable));
+  const usenet = rows.find((row) => row.protocol === 'usenet');
+  assert.equal(usenet.implementation, 'NzbIndex');
+  assert.equal(usenet.redirect, true);
+  assert.ok(rows[1].priority < rows.find((row) => row.name === 'Extra').priority);
   fs.writeFileSync(xml, config.replace('info', 'debug'));
   assert.equal(prepareProwlarrData(root, 9697), key);
   assert.match(fs.readFileSync(xml, 'utf8'), /debug/);
-  await seedInternetArchive(root, () => assert.fail('must not re-create an indexer the user deleted'), 9);
+  rows.shift();
+  rows[0].enable = false;
+  const restarted = fakeProwlarr(rows);
+  await seedBookIndexers(prepareBookIndexers(root), restarted.request, 9);
+  assert.equal(restarted.calls.length, 0);
 });
 
-test('an interrupted first configuration resumes without duplicate sources', async (t) => {
-  const { root } = freshInstall(t);
-  await assert.rejects(seedInternetArchive(root, () => { throw new Error('interrupted'); }, 1));
-  const calls = [];
-  await seedInternetArchive(root, (route, method) => {
-    calls.push(route);
-    if (!method) return [{ id: 11, definitionName: 'internetarchive', enable: false }];
-  }, 1);
-  assert.deepEqual(calls, ['indexer', 'indexer/11?forceSave=true']);
+test('upgrade respects a removed Internet Archive, renamed/disabled indexers, conflicting names and refreshed definitions', async (t) => {
+  const { root, data } = install(t, true);
+  fs.mkdirSync(path.join(data, 'Definitions'));
+  const updated = path.join(data, 'Definitions', 'noname-club.yml');
+  fs.writeFileSync(updated, 'refreshed by Prowlarr');
+  const { request, rows } = fakeProwlarr([
+    { id: 11, name: 'User name', definitionName: 'noname-club', enable: false },
+    { id: 12, name: 'extra', enable: false },
+    { id: 13, name: 'User NZB', implementation: 'NzbIndex', enable: false },
+  ]);
+  await seedBookIndexers(prepareBookIndexers(root), request, 1);
+  assert.equal(fs.readFileSync(updated, 'utf8'), 'refreshed by Prowlarr');
+  assert.deepEqual(rows.map((row) => row.name), ['User name', 'extra', 'User NZB', 'Knaben', 'Anidex']);
+  assert.ok(rows.slice(0, 3).every(({ enable }) => !enable));
+});
+
+test('a failed enable is retried only for the created id, and does not block other indexers', async (t) => {
+  const { root } = install(t);
+  const { request, rows } = fakeProwlarr();
+  let interrupted = false;
+  await seedBookIndexers(prepareBookIndexers(root), (route, method, body) => {
+    if (method === 'PUT' && body.name === 'Internet Archive') {
+      interrupted = true;
+      throw new Error('interrupted');
+    }
+    return request(route, method, body);
+  }, 1, { cancelled: () => interrupted && rows.length === 6 && rows.at(-1).enable });
+  assert.equal(rows.length, 6);
+  assert.equal(rows[0].enable, false);
+  assert.ok(rows.slice(1).every((row) => row.enable));
+  const restarted = fakeProwlarr(rows);
+  await seedBookIndexers(prepareBookIndexers(root), restarted.request, 1);
+  assert.deepEqual(restarted.calls.map(([route]) => route), ['indexer', 'indexer/100?forceSave=true']);
+  assert.equal(rows[0].enable, true);
+});
+
+test('will not enable a changed or newly private indexer after an interrupted setup', async (t) => {
+  const { root } = install(t);
+  const { request, rows } = fakeProwlarr();
+  const warnings = [];
+  await seedBookIndexers(prepareBookIndexers(root), (route, method, body) => {
+    const item = request(route, method, body);
+    if (method === 'POST' && item.name === 'Internet Archive') item.privacy = 'private';
+    return item;
+  }, 1, { log: (message) => warnings.push(message), cancelled: () => rows.length === 1 });
+  assert.equal(rows[0].enable, false);
+  assert.match(warnings.join(' '), /not enabling/);
+  rows[0].privacy = 'public';
+  rows[0].priority = 50;
+  await seedBookIndexers(prepareBookIndexers(root), request, 1);
+  assert.equal(rows.length, 6);
+  assert.equal(rows[0].enable, false);
+});
+
+test('the smaller core set, opt-out and a bad optional definition do not affect remaining sources', async (t) => {
+  const { root, dir, data, db } = install(t);
+  assert.equal(bookIndexerMode(), 'all');
+  assert.equal(bookIndexerMode('CORE'), 'core');
+  assert.equal(prepareBookIndexers(root, bookIndexerMode('0')), null);
+  assert.equal(fs.existsSync(path.join(data, 'Definitions')), false);
+  fs.writeFileSync(db, ''); // opt in after the initial launch
+  const source = path.join(dir, 'noname-club.yml');
+  fs.writeFileSync(source, 'changed');
+  const errors = [];
+  const { request, rows } = fakeProwlarr();
+  await seedBookIndexers(prepareBookIndexers(root, 'core', (message) => errors.push(message)), request, 2);
+  assert.match(errors.join(' '), /noname-club: checksum mismatch/);
+  assert.deepEqual(rows.map((row) => row.name), ['Internet Archive', 'NZBIndex', 'Knaben']);
+  fs.writeFileSync(source, definition('noname-club', 'NoNaMe Club'));
+  await seedBookIndexers(prepareBookIndexers(root), request, 2);
+  assert.deepEqual(rows.slice(3).map((row) => row.name), ['NoNaMe Club', 'Extra', 'Anidex']);
 });
 
 test('recovery drops stale WAL/SHM left by a crashed Prowlarr before a fresh start', async (t) => {

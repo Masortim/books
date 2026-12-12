@@ -23,7 +23,7 @@ function property(source, name, kind = 'string') {
   const declaration = source.slice(start);
   const match = kind === 'number'
     ? new RegExp(`\\b${name}\\s*:\\s*(\\d+)`).exec(declaration)
-    : new RegExp(`\\b${name}\\s*:\\s*(['"])([^'"]+)\\1`).exec(declaration);
+    : new RegExp(`\\b${name}\\s*:\\s*(['"])([^\\r\\n]*?)\\1`).exec(declaration);
   return match ? (kind === 'number' ? Number(match[1]) : match[2]) : null;
 }
 
@@ -80,9 +80,21 @@ function pluginApiVersion(upstreamDir) {
   return value;
 }
 
-/** Clone and verify the signed, pinned open indexer plugins for this release build. */
+/** Each publisher has its own commit, licence and signing key. Plugin slugs are global. */
 export async function fetchOpenPlugins(ctx) {
   const spec = ctx.sources.openPlugins;
+  const apiVersion = pluginApiVersion(ctx.paths.upstream);
+  const seen = new Set();
+  const primary = await fetchPublisher(spec, ctx.paths.openPlugins, apiVersion, seen);
+  const additional = [];
+  for (const publisher of spec.additional ?? []) {
+    const directory = `${ctx.paths.openPlugins}-${additional.length + 1}`;
+    additional.push(await fetchPublisher(publisher, directory, apiVersion, seen));
+  }
+  return { ...primary, additional };
+}
+
+async function fetchPublisher(spec, directory, apiVersion, seen) {
   if (!spec || typeof spec.repo !== 'string' || !COMMIT.test(spec.commit ?? '')) {
     throw new Error('sources.json must pin openPlugins.repo and a full openPlugins.commit');
   }
@@ -95,7 +107,6 @@ export async function fetchOpenPlugins(ctx) {
 
   const repoSlug = repoSlugFromUrl(spec.repo);
   const repository = `https://github.com/${repoSlug}`;
-  const directory = ctx.paths.openPlugins;
   rmrf(directory);
   await git([
     '-c', 'core.autocrlf=false',
@@ -118,8 +129,13 @@ export async function fetchOpenPlugins(ctx) {
     throw new Error(`open plugin LICENSE checksum mismatch: expected ${spec.licenseSha256}, got ${licenseSha256}`);
   }
 
-  const apiVersion = pluginApiVersion(ctx.paths.upstream);
-  const seen = new Set();
+  const noticesFile = path.join(directory, 'THIRD_PARTY_NOTICES.md');
+  if (spec.noticesSha256 || fs.existsSync(noticesFile)) {
+    if (!SHA256.test(spec.noticesSha256 ?? '') || !fs.lstatSync(noticesFile).isFile() ||
+        sha256(fs.readFileSync(noticesFile)) !== spec.noticesSha256) {
+      throw new Error(`${repoSlug}: missing or mismatched third-party notices pin`);
+    }
+  }
   const plugins = [];
   for (const pin of spec.plugins) {
     const type = String(pin?.type ?? '');
@@ -174,7 +190,7 @@ export async function fetchOpenPlugins(ctx) {
     log(`verified signed open indexer plugin ${type} ${pin.version} (${pin.sha256.slice(0, 12)}...)`);
   }
 
-  return { repository, commit, apiVersion, directory, licenseFile, licenseSha256, plugins };
+  return { repository, commit, apiVersion, directory, licenseFile, licenseSha256, noticesSha256: spec.noticesSha256, plugins };
 }
 
 /** Copy verified plugins into the application bundle; the launcher seeds them into writable app data. */
@@ -184,11 +200,30 @@ export function installOpenPlugins(appDir, source) {
   mkdirp(destination);
   fs.copyFileSync(source.licenseFile, path.join(destination, 'LICENSE'));
 
-  for (const plugin of source.plugins) {
-    const sourceFile = path.join(source.directory, ...plugin.file.split('/'));
-    const targetFile = path.join(destination, ...plugin.file.split('/'));
-    mkdirp(path.dirname(targetFile));
-    fs.copyFileSync(sourceFile, targetFile);
+  // Keep the flat v1 manifest so older launchers seed and preserve plugins by slug as before.
+  // Record the exact source for each group, not just the first repository's commit.
+  const publishers = [];
+  const plugins = [];
+  for (const group of [source, ...(source.additional ?? [])]) {
+    const { repository, commit } = group;
+    const name = repoSlugFromUrl(repository).split('/')[1];
+    const files = [];
+    const copyNotice = (original, file, expected) => {
+      const target = path.join(destination, 'licenses', file);
+      mkdirp(path.dirname(target));
+      fs.copyFileSync(path.join(group.directory, original), target, fs.constants.COPYFILE_EXCL);
+      files.push({ file, sha256: expected });
+    };
+    if (group !== source) copyNotice('LICENSE', `${name}-MIT.txt`, group.licenseSha256);
+    if (group.noticesSha256) copyNotice('THIRD_PARTY_NOTICES.md', `${name}-NOTICES.md`, group.noticesSha256);
+    publishers.push({ repository, commit, types: group.plugins.map(({ type }) => type), files });
+    for (const plugin of group.plugins) {
+      const sourceFile = path.join(group.directory, ...plugin.file.split('/'));
+      const targetFile = path.join(destination, ...plugin.file.split('/'));
+      mkdirp(path.dirname(targetFile));
+      fs.copyFileSync(sourceFile, targetFile, fs.constants.COPYFILE_EXCL);
+      plugins.push(plugin);
+    }
   }
 
   const manifest = {
@@ -196,7 +231,8 @@ export function installOpenPlugins(appDir, source) {
     repository: source.repository,
     commit: source.commit,
     apiVersion: source.apiVersion,
-    plugins: source.plugins.map(({ type, label, version, file, sha256: digest }) => ({ type, label, version, file, sha256: digest })),
+    publishers,
+    plugins,
   };
   writeJson(path.join(destination, 'manifest.json'), manifest);
   return {
@@ -206,6 +242,7 @@ export function installOpenPlugins(appDir, source) {
     license: 'MIT',
     licenseFile: 'licenses/bookorbit-open-plugins-MIT.txt',
     licenseSha256: source.licenseSha256,
-    plugins: manifest.plugins,
+    publishers,
+    plugins,
   };
 }

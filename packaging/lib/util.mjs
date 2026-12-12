@@ -244,10 +244,10 @@ export async function extractZip(archive, dest, { members = [], logName = 'extra
   }
 }
 
-export async function extractTarGz(archive, dest, { strip = 0, logName = 'extract' } = {}) {
+export async function extractTarGz(archive, dest, { strip = 0, members = [], logName = 'extract' } = {}) {
   mkdirp(dest);
   const tar = IS_WIN ? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
-  await sh(tar, ['-xzf', archive, '-C', dest, ...(strip ? [`--strip-components=${strip}`] : [])], { logName, quiet: true });
+  await sh(tar, ['-xzf', archive, '-C', dest, ...(strip ? [`--strip-components=${strip}`] : []), ...members], { logName, quiet: true });
 }
 
 /** Finds the first file with the given name below `root` (breadth first), or null. */
