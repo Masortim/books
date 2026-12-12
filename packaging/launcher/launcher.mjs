@@ -480,6 +480,7 @@ async function configureProwlarr(config, env, state) {
     connection = await startProwlarr({
       root: ROOT, port, logFile: FILE.prowlarrLog, log: logLine,
       cancelled: () => state.stopRequested,
+      recorded: readLock()?.prowlarr,
       onSpawn(instance, child) {
         state.prowlarr = instance;
         state.prowlarrChild = child;

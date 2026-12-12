@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { prepareProwlarrData, prowlarrEnv, prowlarrMode, seedInternetArchive } from '../launcher/prowlarr.mjs';
+import { prepareProwlarrData, prowlarrEnv, prowlarrMode, seedInternetArchive, recoverBundledProwlarr } from '../launcher/prowlarr.mjs';
 import { readPeImports } from '../lib/pe.mjs';
 import { latestProwlarrPins, prowlarrPin, dotnetPin, consoleChannel } from '../lib/prowlarr-sources.mjs';
 import { prepareConsole } from '../lib/prowlarr.mjs';
@@ -201,4 +201,76 @@ test('an interrupted first configuration resumes without duplicate sources', asy
     if (!method) return [{ id: 11, definitionName: 'internetarchive', enable: false }];
   }, 1);
   assert.deepEqual(calls, ['indexer', 'indexer/11?forceSave=true']);
+});
+
+test('recovery drops stale WAL/SHM left by a crashed Prowlarr before a fresh start', async (t) => {
+  const root = scratch(t);
+  const dir = path.join(root, 'data', 'prowlarr');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'prowlarr.db'), 'x');
+  fs.writeFileSync(path.join(dir, 'prowlarr.db-wal'), 'x');
+  fs.writeFileSync(path.join(dir, 'prowlarr.db-shm'), 'x');
+  const killed = [];
+  await recoverBundledProwlarr({
+    root, procs: () => [], killPid: (pid) => { killed.push(pid); return true; }, isAlive: () => false, log: () => {},
+  });
+  assert.deepEqual(killed, []);
+  assert.ok(fs.existsSync(path.join(dir, 'prowlarr.db')));
+  assert.ok(!fs.existsSync(path.join(dir, 'prowlarr.db-wal')));
+  assert.ok(!fs.existsSync(path.join(dir, 'prowlarr.db-shm')));
+});
+
+test('recovery stops a bundled Prowlarr that outlived its launcher and holds the database', async (t) => {
+  const root = scratch(t);
+  const dir = path.join(root, 'data', 'prowlarr');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'prowlarr.db'), 'x');
+  fs.writeFileSync(path.join(dir, 'prowlarr.db-wal'), 'x');
+  const killed = [];
+  const result = await recoverBundledProwlarr({
+    root, procs: () => [4242], killPid: (pid) => { killed.push(pid); return true; }, isAlive: () => true, log: () => {},
+  });
+  assert.equal(result.mode, 'fresh');
+  assert.deepEqual(killed, [4242]);
+  assert.ok(!fs.existsSync(path.join(dir, 'prowlarr.db-wal')));
+});
+
+test('recovery reuses a recorded running instance instead of starting a second one', async (t) => {
+  const root = scratch(t);
+  const dir = path.join(root, 'data', 'prowlarr');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'config.xml'), '<Config><ApiKey>abcdef0123456789abcdef0123456789</ApiKey></Config>');
+  const result = await recoverBundledProwlarr({
+    root,
+    recorded: { pid: 99, port: 9696 },
+    procs: () => [99],
+    killPid: () => assert.fail('must not kill a healthy recorded instance'),
+    isAlive: () => true,
+    reachable: async () => ({ version: '3.1.0.5799', runtimeVersion: '10.0.16', appName: 'Prowlarr', appData: dir }),
+    log: () => {},
+  });
+  assert.equal(result.mode, 'attach');
+  assert.equal(result.instance.pid, 99);
+  assert.equal(result.instance.port, 9696);
+});
+
+test('recovery kills a recorded instance that no longer answers and starts fresh', async (t) => {
+  const root = scratch(t);
+  const dir = path.join(root, 'data', 'prowlarr');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'config.xml'), '<Config><ApiKey>abcdef0123456789abcdef0123456789</ApiKey></Config>');
+  fs.writeFileSync(path.join(dir, 'prowlarr.db-wal'), 'x');
+  const killed = [];
+  const result = await recoverBundledProwlarr({
+    root,
+    recorded: { pid: 99, port: 9696 },
+    procs: () => [99],
+    killPid: (pid) => { killed.push(pid); return true; },
+    isAlive: () => true,
+    reachable: async () => { throw new Error('connection refused'); },
+    log: () => {},
+  });
+  assert.equal(result.mode, 'fresh');
+  assert.deepEqual(killed, [99]);
+  assert.ok(!fs.existsSync(path.join(dir, 'prowlarr.db-wal')));
 });

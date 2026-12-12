@@ -3,6 +3,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -115,8 +116,138 @@ function removeSharedAccess(root, log) {
   if (result.status !== 0) log('Could not restrict Prowlarr data permissions; use a private folder on NTFS');
 }
 
-export async function startProwlarr({ root, port, logFile, log, onSpawn, cancelled }) {
+// ---------------------------------------------------------------------------------------------
+// Recovery of a bundled Prowlarr left behind by a previous (crashed) launch
+// ---------------------------------------------------------------------------------------------
+
+const READINESS_DEADLINE_MS = 120000;
+
+/** PIDs of Prowlarr.Console.exe processes whose image path is exactly our bundled binary. */
+function listBundledProwlarrPids(root) {
+  try {
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      'Get-Process -Name "Prowlarr.Console" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:BO_EXE } | ForEach-Object { $_.Id }'],
+      { windowsHide: true, encoding: 'utf8', timeout: 10000, env: { ...process.env, BO_EXE: executable(root) } });
+    if (result.status !== 0) return [];
+    return (result.stdout || '').split(/\r?\n/).map((line) => Number(line.trim())).filter((n) => Number.isInteger(n) && n > 0);
+  } catch {
+    return [];
+  }
+}
+
+/** Force-kill one of our bundled Prowlarr processes; refuse (and report) anything else by that name. */
+function killBundledProwlarr(root, pid, log) {
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '$ErrorActionPreference = "Stop"; $p = Get-Process -Id $env:BO_PID -ErrorAction Stop; if ($p.Path -ne $env:BO_EXE) { exit 2 }; $p | Stop-Process -Force'],
+    { windowsHide: true, encoding: 'utf8', timeout: 15000, env: { ...process.env, BO_PID: String(pid), BO_EXE: executable(root) } });
+  if (result.status === 2) {
+    log(`refused to stop pid ${pid}: not our bundled Prowlarr`);
+    return false;
+  }
+  return result.status === 0;
+}
+
+/** Drop the write-ahead journal/SHM files left in the data directory by a crash. Safe only when no
+ * bundled Prowlarr holds the database; the caller guarantees that first. */
+function removeStaleWalShm(root, log) {
+  for (const suffix of ['-wal', '-shm']) {
+    const file = path.join(dataDir(root), `prowlarr.db${suffix}`);
+    if (fs.existsSync(file)) {
+      try {
+        fs.unlinkSync(file);
+        log(`removed stale Prowlarr journal ${path.basename(file)}`);
+      } catch (error) {
+        log(`could not remove ${path.basename(file)}: ${error?.message ?? error}`);
+      }
+    }
+  }
+}
+
+/**
+ * Before starting a fresh Prowlarr, make sure the data directory is not held by a left-over
+ * instance from a previous launch that ended without a clean shutdown. A second process opening
+ * the same SQLite database silently blocks on the lock and never binds its web port - the exact
+ * "starting… then fetch failed" symptom.
+ *
+ * - A recorded instance that is still alive and answering is reused (no second process is started).
+ * - Any bundled Prowlarr that cannot be reached (zombie or orphan) is stopped, then stale journals
+ *   are dropped so the new process migrates a clean database.
+ *
+ * Injection points (procs/killPid/isAlive/reachable) keep the orchestration unit-testable without
+ * touching real Windows processes.
+ */
+export async function recoverBundledProwlarr({
+  root, recorded, log = () => {},
+  procs = listBundledProwlarrPids,
+  killPid = (pid) => killBundledProwlarr(root, pid, log),
+  isAlive = (pid) => ownsProcess(root, pid),
+  reachable = async (port, key) => { try { return await api(port, key, 'system/status'); } catch { return null; } },
+} = {}) {
+  const live = new Set(procs(root).filter((pid) => isAlive(pid)));
+  // Reuse a healthy recorded instance instead of fighting it for the database lock.
+  if (recorded?.pid && live.has(recorded.pid)) {
+    try {
+      const key = readKey(root);
+      const status = await reachable(recorded.port, key);
+      if (status) {
+        log(`reusing already running Prowlarr ${recorded.pid} on port ${recorded.port}`);
+        return { mode: 'attach', instance: { pid: recorded.pid, port: recorded.port }, apiKey: key };
+      }
+    } catch {
+      // unreachable - fall through and clean it up
+    }
+  }
+  let killed = 0;
+  for (const pid of live) {
+    if (recorded?.pid === pid) continue; // handled by the explicit kill below
+    if (killPid(pid)) killed++;
+  }
+  if (recorded?.pid && live.has(recorded.pid) && killPid(recorded.pid)) killed++;
+  if (killed) log(`stopped ${killed} leftover Prowlarr process(es) holding the data directory`);
+  // No bundled Prowlarr should be alive now; drop journals from a crash so migration starts clean.
+  removeStaleWalShm(root, log);
+  return { mode: 'fresh' };
+}
+
+function tcpListening(port) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ port, host: '127.0.0.1' });
+    const done = (value) => { try { socket.destroy(); } catch { /* already gone */ } resolve(value); };
+    socket.setTimeout(1500);
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+    socket.once('timeout', () => done(false));
+  });
+}
+
+export async function startProwlarr({ root, port, logFile, log = () => {}, onSpawn, cancelled, recorded } = {}) {
   const apiKey = prepareProwlarrData(root, port);
+  const recovery = await recoverBundledProwlarr({ root, recorded, log });
+  if (recovery.mode === 'attach') {
+    const instance = recovery.instance;
+    onSpawn?.(instance, null); // record ownership before seeding
+    const request = (...args) => api(instance.port, apiKey, ...args);
+    try {
+      const status = await request('system/status');
+      const profiles = await request('appprofile');
+      if (profiles?.[0]?.id) {
+        for (let attempt = 1; attempt <= 3 && !cancelled(); attempt++) {
+          try {
+            await seedInternetArchive(root, request, profiles[0].id);
+            break;
+          } catch (error) {
+            log(`Internet Archive setup (attempt ${attempt}): ${error.message}`);
+            if (attempt < 3) await sleep(750);
+          }
+        }
+      }
+      log(`Prowlarr ${status.version}, .NET ${status.runtimeVersion} ready on ${baseUrl(instance.port)} (reused)`);
+    } catch (error) {
+      log(`reused Prowlarr health check failed: ${error?.message ?? error}`);
+    }
+    return { prowlarrUrl: baseUrl(instance.port), prowlarrApiKey: apiKey, prowlarrAllowPrivate: true };
+  }
+
   const exe = executable(root);
   const dotnet = path.join(root, 'runtime', 'dotnet');
   if (!fs.existsSync(exe) || !fs.existsSync(path.join(dotnet, 'dotnet.exe'))) throw new Error('Missing bundled Prowlarr or .NET');
@@ -132,9 +263,9 @@ export async function startProwlarr({ root, port, logFile, log, onSpawn, cancell
   child.on('error', (error) => log(`Prowlarr process: ${error.message}`));
   child.once('exit', (code) => log(`Prowlarr exited: ${code}`));
   if (!child.pid) throw new Error('Could not spawn Prowlarr.Console.exe');
-  onSpawn({ pid: child.pid, port }, child); // record ownership before waiting for migrations
+  onSpawn?.({ pid: child.pid, port }, child); // record ownership before waiting for migrations
   const request = (...args) => api(port, apiKey, ...args);
-  const deadline = Date.now() + 60000;
+  const deadline = Date.now() + READINESS_DEADLINE_MS;
   let lastError;
   while (Date.now() < deadline && !cancelled()) {
     if (child.exitCode !== null || child.signalCode) throw new Error(`Prowlarr exited during startup (${child.exitCode})`);
@@ -166,7 +297,12 @@ export async function startProwlarr({ root, port, logFile, log, onSpawn, cancell
     }
     await sleep(300);
   }
-  throw new Error(`Prowlarr did not become ready: ${lastError?.message ?? 'startup interrupted'}`);
+  const alive = child.exitCode === null && !child.signalCode;
+  const listening = await tcpListening(port).catch(() => false);
+  throw new Error(
+    `did not become ready within ${Math.round(READINESS_DEADLINE_MS / 1000)}s ` +
+    `(process ${alive ? 'alive' : 'gone'}, port ${listening ? 'listening' : 'not listening'}): ${lastError?.message ?? 'startup interrupted'}`,
+  );
 }
 
 // Windows recycles PIDs. Without the original ChildProcess handle the watchdog
