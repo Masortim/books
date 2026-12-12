@@ -14,6 +14,11 @@ const NATIVE = [
 ];
 const CORE = new Set(['internetarchive', 'ebookbay', 'bigfangroup', 'noname-club', 'megapeer', 'torrentby', 'nzbindex', 'knaben']);
 const MAX_PARALLEL_HEALTH_CHECKS = 8;
+// Domains are probed with a short timeout and high concurrency before the slower, budgeted
+// Prowlarr indexer test, so dead or closed mirrors are excluded from search without starving
+// the sources that actually answer.
+const MAX_PARALLEL_DOMAIN_PROBES = 16;
+const DOMAIN_PROBE_BUDGET_MS = 22_000;
 
 export function bookIndexerMode(value = 'core') {
   const mode = String(value).trim().toLowerCase();
@@ -137,7 +142,7 @@ function unchangedManagedDefinition(row, source) {
 }
 
 /** Check only our pinned default entries; custom/user indexers and intentionally disabled rows stay untouched. */
-async function checkExistingSources(plan, request, existing, { log, cancelled, until }) {
+async function checkExistingSources(plan, request, existing, { log, cancelled, until, probe } = {}) {
   const queue = plan.sources.filter((source) => plan.state.sources[source.id] === 'done');
   const worker = async () => {
     for (let source = queue.shift(); source !== undefined; source = queue.shift()) {
@@ -149,6 +154,27 @@ async function checkExistingSources(plan, request, existing, { log, cancelled, u
       }
       const wasQuarantined = plan.state.unavailable[source.id] === item.id;
       if (!item.enable && !wasQuarantined) continue;
+      // Fast path: a definitively dead domain is quarantined without the slower Prowlarr
+      // test, so an already-enabled but now-closed mirror stops being searched immediately.
+      if (typeof probe === 'function' && item.enable && !wasQuarantined) {
+        try {
+          const result = await probe(source);
+          if (result && result.ok === false && result.definitive) {
+            try {
+              await request(`indexer/${item.id}?forceSave=true`, 'PUT', { ...item, enable: false });
+              item.enable = false;
+              plan.state.unavailable[source.id] = item.id;
+              save(plan);
+              log(`Prowlarr ${source.id} domain is unreachable (${result.reason ?? 'no response'}); it was disabled`);
+            } catch (disableError) {
+              log(`Prowlarr ${source.id} domain unreachable; could not disable it (${disableError.message})`);
+            }
+            continue;
+          }
+        } catch {
+          // Probe error: fall through to the authoritative Prowlarr test below.
+        }
+      }
       try {
         await request('indexer/test', 'POST', item);
         if (wasQuarantined) {
@@ -244,16 +270,49 @@ async function disableExcludedSources(plan, request, existing, log) {
 }
 
 /** One broken definition must not abort the rest or prevent BookOrbit from starting. */
-export async function seedBookIndexers(plan, request, profileId, { log = () => {}, cancelled = () => false } = {}) {
+async function prefilterPendingByDomain(plan, probe, { log, cancelled, until, unavailableThisRun }) {
+  const queue = plan.pending.filter(({ id }) =>
+    plan.state.sources[id] !== 'done' && plan.state.sources[id] !== 'external' && !unavailableThisRun.has(id));
+  if (!queue.length) return;
+  let changed = false;
+  const worker = async () => {
+    for (let source = queue.shift(); source !== undefined; source = queue.shift()) {
+      if (cancelled() || Date.now() >= until) return;
+      try {
+        const result = await probe(source);
+        // Only skip domains we can prove are gone (no DNS record, nothing listening).
+        // Ambiguous probes are left for the authoritative Prowlarr indexer test.
+        if (result && result.ok === false && result.definitive) {
+          unavailableThisRun.add(source.id);
+          plan.state.unavailable[source.id] = true;
+          changed = true;
+          log(`Prowlarr ${source.id} domain is unreachable (${result.reason ?? 'no response'}); skipping and will retry next launch`);
+        }
+      } catch (error) {
+        log(`Prowlarr ${source.id} domain probe error: ${error?.message ?? error}`);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_DOMAIN_PROBES, queue.length) }, worker));
+  if (changed) save(plan);
+}
+
+/** One broken definition must not abort the rest or prevent BookOrbit from starting. */
+export async function seedBookIndexers(plan, request, profileId, { log = () => {}, cancelled = () => false, probe } = {}) {
   if (!plan?.sources.length && !plan?.pending.length && !plan?.excluded?.length) return;
   const until = Date.now() + 30_000;
   const unavailableThisRun = new Set();
+  // Cheap reachability gate: drop definitively-dead domains from the pending set before the
+  // budgeted Prowlarr test, so a pile of closed mirrors neither blocks startup nor reaches a search.
+  if (typeof probe === 'function') {
+    await prefilterPendingByDomain(plan, probe, { log, cancelled, until: Date.now() + DOMAIN_PROBE_BUDGET_MS, unavailableThisRun });
+  }
   for (let attempt = 1; attempt <= 3 && !cancelled(); attempt++) {
     try {
       const existing = await request('indexer');
       if (!Array.isArray(existing)) throw new Error('invalid indexer list');
       if (attempt === 1 && plan.excluded?.length) await disableExcludedSources(plan, request, existing, log);
-      if (attempt === 1 && plan.sources.length) await checkExistingSources(plan, request, existing, { log, cancelled, until });
+      if (attempt === 1 && plan.sources.length) await checkExistingSources(plan, request, existing, { log, cancelled, until, probe });
       const queue = plan.pending.filter(({ id }) =>
         plan.state.sources[id] !== 'done' && plan.state.sources[id] !== 'external' && !unavailableThisRun.has(id));
       const worker = async () => {
