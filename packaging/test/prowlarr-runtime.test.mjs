@@ -321,6 +321,22 @@ test('first launch probes sources before enabling and restarts quarantine source
   assert.equal(restarted.calls.filter(([, method]) => method === 'PUT').length, 0);
 });
 
+test('retries transient first-run indexer failures before marking a source unavailable', async (t) => {
+  const { root } = install(t);
+  const initial = fakeProwlarr();
+  let archiveAttempts = 0;
+  await seedBookIndexers(prepareBookIndexers(root, 'all'), (route, method, body) => {
+    if (route === 'indexer/test' && body.name === 'Internet Archive') {
+      const failures = [new Error('fetch failed'), new Error('Prowlarr POST indexer/test: HTTP 503')];
+      if (archiveAttempts < failures.length) throw failures[archiveAttempts++];
+      archiveAttempts++;
+    }
+    return initial.request(route, method, body);
+  }, 1);
+  assert.equal(archiveAttempts, 3);
+  assert.equal(initial.rows.some((row) => row.name === 'Internet Archive' && row.enable), true);
+});
+
 test('a failed initial Prowlarr probe leaves that endpoint out and retries on the next launch', async (t) => {
   const { root } = install(t);
   const initial = fakeProwlarr();
