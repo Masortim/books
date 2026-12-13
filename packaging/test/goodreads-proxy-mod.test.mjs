@@ -38,5 +38,10 @@ test('Goodreads book metadata HTML and autocomplete requests both use the config
   const source = `import { fetchWithThrottle } from '../../fetch-with-throttle';\ntype GoodreadsFetchOp = 'search' | 'search-autocomplete' | 'search-by-isbn' | 'lookup';\nasync attemptHtml(url, context) {\n    try {\n      const res = await fetchWithThrottle(url, {\n        headers: HEADERS,\n        signal: buildRequestSignal(PROVIDER_TIMEOUT_MS.SCRAPE, context.deadline.signal),\n      });\n    }\n}\nasync fetchJson(url, signal) {\n    try {\n      const res = await fetchWithThrottle(url, { headers: JSON_HEADERS, signal: buildRequestSignal(PROVIDER_TIMEOUT_MS.SCRAPE, signal) });\n    }\n}`;
   const patched = patchGoodreadsBookProvider(source);
   assert.equal((patched.match(/dispatcher: goodreadsProxy/g) ?? []).length, 2);
+  assert.equal((patched.match(/response.status === 202/g) ?? []).length, 1);
+  assert.match(patched, /isWafChallenge\(response.status, await response.clone\(\)\.text\(\)\)/);
+  assert.match(patched, /catch \(error\)[\s\S]*alternateUrl === url/);
+  assert.match(patched, /await fetchWithThrottle\(alternateUrl, init\)/);
+  assert.equal((patched.match(/fetchGoodreadsWithFallback\(url,/g) ?? []).length, 2);
   assert.equal((patched.match(/goodreadsProxyDispatcher\(\(await this\.providerConfig\.getConfig\(\)\)/g) ?? []).length, 2);
 });
