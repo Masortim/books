@@ -13,7 +13,9 @@ const NATIVE = [
   { id: 'anidex', name: 'Anidex', implementation: 'Anidex', configContract: 'AnidexSettings', protocol: 'torrent', baseUrl: 'https://anidex.info/' },
 ];
 const CORE = new Set(['internetarchive', 'ebookbay', 'bigfangroup', 'noname-club', 'megapeer', 'torrentby', 'nzbindex', 'knaben']);
-const MAX_PARALLEL_HEALTH_CHECKS = 8;
+// Do not stampede public trackers during first-run setup: several providers apply
+// per-IP limits, so a small queue improves the chance that the entire catalog passes.
+const MAX_PARALLEL_HEALTH_CHECKS = 3;
 // Domains are probed with a short timeout and high concurrency before the slower, budgeted
 // Prowlarr indexer test, so dead or closed mirrors are excluded from search without starving
 // the sources that actually answer.
@@ -125,7 +127,22 @@ function pendingFingerprint(row) {
 }
 
 function temporaryHealthFailure(error) {
-  return /\bHTTP (?:429|5\d\d)\b/.test(error instanceof Error ? error.message : String(error));
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bHTTP (?:429|5\d\d)\b|fetch failed|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ETIMEDOUT|timeout|timed? out|socket hang up|temporary failure/i.test(message);
+}
+
+async function testWithTransientRetry(request, item) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await request('indexer/test', 'POST', item);
+      return;
+    } catch (error) {
+      if (attempt >= 3 || !temporaryHealthFailure(error)) throw error;
+      // Honor transient upstream/network failures without keeping every other
+      // source in a concurrent first-run burst waiting on an immediate retry.
+      await sleep(250 * attempt);
+    }
+  }
 }
 
 function exactDefinition(row, source) {
@@ -176,7 +193,7 @@ async function checkExistingSources(plan, request, existing, { log, cancelled, u
         }
       }
       try {
-        await request('indexer/test', 'POST', item);
+        await testWithTransientRetry(request, item);
         if (wasQuarantined) {
           delete plan.state.unavailable[source.id];
           save(plan);
@@ -219,7 +236,7 @@ async function seedOne(plan, request, profileId, existing, source, unavailableTh
   if (previous === undefined && !item) {
     const candidate = model(source, profileId);
     try {
-      await request('indexer/test', 'POST', candidate);
+      await testWithTransientRetry(request, candidate);
       tested = true;
     } catch (error) {
       unavailableThisRun.add(source.id);
@@ -239,7 +256,7 @@ async function seedOne(plan, request, profileId, existing, source, unavailableTh
     }
     if (!tested) {
       try {
-        await request('indexer/test', 'POST', item);
+        await testWithTransientRetry(request, item);
       } catch (error) {
         unavailableThisRun.add(source.id);
         plan.state.unavailable[source.id] = item.id;

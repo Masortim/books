@@ -11,6 +11,7 @@
    - `client/src/features/library/portable-windows-paths.ts` (+ `portable-windows-paths.spec.ts`) — правила разбора и сравнения путей с буквами дисков Windows (`C:/`, `E:\Книги`) для веб-интерфейса;
    - `server/src/modules/book-request/indexers/portable-prowlarr.service.ts` — подключение менеджера Prowlarr и синхронизация его источников через штатные сервисы BookOrbit;
    - `server/src/modules/book-request/indexers/portable-book-sources.service.ts` и `portable-book-title.ts` (+ тесты) — однократная настройка плагинов прямых каталогов, автоматический поиск в Library Genesis при блокировке Anna’s Archive и переключение проверенных зеркал LibGen после ошибок;
+   - `server/src/modules/authors/metadata/providers/goodreads/goodreads.provider.ts` (+ тест) — fallback к странице поиска авторов, если Goodreads autocomplete завершился сетевой ошибкой;
    - `client/src/features/settings/` (+ `portable-source-status.spec.ts`) — локализованные подсказки Anna’s Archive, LibGen и Z-Library и различение теста подключения от реального поиска;
    - `server/src/modules/app-info/portable-release-version.ts` и `client/src/components/sidebar/portable-version-ui.ts` — проверка новых выпусков именно портативной сборки (со всеми доработками).
 2. **Точечные привязки по сигнатурам функций/методов (`packaging/mods/helpers.mjs`)**, не зависящие от номеров строк и чужих импортов в начале файла, с обязательной проверкой контрактов (`verify`) после применения.
