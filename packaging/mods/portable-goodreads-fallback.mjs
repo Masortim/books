@@ -46,6 +46,14 @@ const FETCH_REPLACEMENT = `      const requestSignal = authorRequestSignal(REQUE
         if (alternateUrl === url) throw error;
         this.logger.warn('[goodreads_author] request to www.goodreads.com failed; retrying goodreads.com');
         res = await authorProviderFetch(alternateUrl, { headers, signal: requestSignal });
+      }
+      // Goodreads may reject server-side requests with an HTTP response rather than
+      // a network error. A browser can still open the same page; retry the apex host
+      // for rate limits, access denials, and transient upstream errors as well.
+      const alternateUrl = url.replace(/^https:\\/\\/www\\.goodreads\\.com(?=\\/)/, 'https://goodreads.com');
+      if (res.status >= 400 && alternateUrl !== url && !signal?.aborted && !requestSignal.aborted) {
+        this.logger.warn('[goodreads_author] request to www.goodreads.com returned ' + res.status + '; retrying goodreads.com');
+        res = await authorProviderFetch(alternateUrl, { headers, signal: requestSignal });
       }`;
 const SEARCH_TEST_ANCHOR = `  it('lookupById scrapes the author page into a full candidate', async () => {`;
 const SEARCH_TEST = `  it('falls back to the author-search page when autocomplete fetch fails', async () => {
