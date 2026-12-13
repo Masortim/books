@@ -8,6 +8,7 @@ const TYPE = 'packages/types/src/metadata-preferences.ts';
 const DTO = 'server/src/modules/metadata-preferences/dto/update-provider-config.dto.ts';
 const CONFIG = 'server/src/modules/metadata-preferences/provider-config.service.ts';
 const PROVIDER = 'server/src/modules/authors/metadata/providers/goodreads/goodreads.provider.ts';
+const BOOK_PROVIDER = 'server/src/modules/metadata-fetch/providers/goodreads/goodreads.provider.ts';
 const ROWS = 'client/src/features/settings/metadata-preferences/composables/useProviderRows.ts';
 
 export function patchGoodreadsProxyType(source) {
@@ -57,6 +58,23 @@ export function patchGoodreadsProxyProvider(source) {
   return out;
 }
 
+export function patchGoodreadsBookProvider(source) {
+  let out = source;
+  if (!out.includes("import { ProxyAgent } from 'undici';")) {
+    out = replaceOnce(out, "import { fetchWithThrottle } from '../../fetch-with-throttle';", `import { fetchWithThrottle } from '../../fetch-with-throttle';\nimport { ProxyAgent } from 'undici';`, { modId: MOD_ID, file: BOOK_PROVIDER, step: 'import HTTP proxy dispatcher for book metadata' });
+  }
+  const helper = `type GoodreadsFetchOp = 'search' | 'search-autocomplete' | 'search-by-isbn' | 'lookup';`;
+  const helperBlock = `${helper}\n\nlet cachedGoodreadsProxyUrl = '';\nlet cachedGoodreadsProxyAgent: ProxyAgent | undefined;\nfunction goodreadsProxyDispatcher(value: string): ProxyAgent | undefined {\n  const proxyUrl = value.trim();\n  if (!proxyUrl) return undefined;\n  let parsed: URL;\n  try { parsed = new URL(proxyUrl); } catch { throw new Error('Goodreads proxy URL must be a valid HTTP(S) URL'); }\n  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {\n    throw new Error('Goodreads proxy must be an HTTP(S) URL without embedded credentials');\n  }\n  if (proxyUrl !== cachedGoodreadsProxyUrl) {\n    void cachedGoodreadsProxyAgent?.close().catch(() => undefined);\n    cachedGoodreadsProxyUrl = proxyUrl;\n    cachedGoodreadsProxyAgent = new ProxyAgent(proxyUrl);\n  }\n  return cachedGoodreadsProxyAgent;\n}`;
+  if (!out.includes('function goodreadsProxyDispatcher')) out = replaceOnce(out, helper, helperBlock, { modId: MOD_ID, file: BOOK_PROVIDER, step: 'create Goodreads proxy dispatcher for book fetches' });
+  // Both HTML details/search and JSON autocomplete calls use fetchWithThrottle. Attach the
+  // configured dispatcher to each so neither search mode silently bypasses the setting.
+  out = out.replace('    try {\n      const res = await fetchWithThrottle(url, {\n        headers: HEADERS,', '    try {\n      const goodreadsProxy = goodreadsProxyDispatcher((await this.providerConfig.getConfig()).goodreads.proxyUrl);\n      const res = await fetchWithThrottle(url, {\n        headers: HEADERS,');
+  out = out.replace('        signal: buildRequestSignal(PROVIDER_TIMEOUT_MS.SCRAPE, context.deadline.signal),\n      });', '        signal: buildRequestSignal(PROVIDER_TIMEOUT_MS.SCRAPE, context.deadline.signal),\n        ...(goodreadsProxy ? { dispatcher: goodreadsProxy } : {}),\n      } as RequestInit);');
+  out = out.replace('    try {\n      const res = await fetchWithThrottle(url, { headers: JSON_HEADERS, signal: buildRequestSignal(PROVIDER_TIMEOUT_MS.SCRAPE, signal) });', '    try {\n      const goodreadsProxy = goodreadsProxyDispatcher((await this.providerConfig.getConfig()).goodreads.proxyUrl);\n      const res = await fetchWithThrottle(url, { headers: JSON_HEADERS, signal: buildRequestSignal(PROVIDER_TIMEOUT_MS.SCRAPE, signal), ...(goodreadsProxy ? { dispatcher: goodreadsProxy } : {}) } as RequestInit);');
+  if (!out.includes('dispatcher: goodreadsProxy')) throw new Error(`[mod:${MOD_ID}] Goodreads book metadata fetch calls not found`);
+  return out;
+}
+
 export const portableGoodreadsProxyMod = {
   id: MOD_ID,
   description: 'Allow Goodreads author metadata requests to use a configurable HTTP(S) proxy.',
@@ -66,6 +84,7 @@ export const portableGoodreadsProxyMod = {
     editSource(srcDir, CONFIG, patchGoodreadsProxyConfig);
     editSource(srcDir, ROWS, patchGoodreadsProxyRows);
     editSource(srcDir, PROVIDER, patchGoodreadsProxyProvider);
+    editSource(srcDir, BOOK_PROVIDER, patchGoodreadsBookProvider);
   },
   verify(srcDir) {
     const type = readSource(srcDir, TYPE).text;
@@ -73,8 +92,9 @@ export const portableGoodreadsProxyMod = {
     const config = readSource(srcDir, CONFIG).text;
     const rows = readSource(srcDir, ROWS).text;
     const provider = readSource(srcDir, PROVIDER).text;
+    const bookProvider = readSource(srcDir, BOOK_PROVIDER).text;
     if (!type.includes('interface GoodreadsProviderConfig') || !dto.includes('proxyUrl?: string') ||
       !config.includes("goodreads: { enabled: true, proxyUrl: '' }") || !rows.includes("key: 'proxyUrl'") ||
-      !provider.includes('dispatcher: goodreadsProxy')) throw new Error(`[mod:${MOD_ID}] Goodreads proxy configuration is incomplete`);
+      !provider.includes('dispatcher: goodreadsProxy') || (bookProvider.match(/dispatcher: goodreadsProxy/g) ?? []).length < 2) throw new Error(`[mod:${MOD_ID}] Goodreads proxy configuration is incomplete`);
   },
 };
