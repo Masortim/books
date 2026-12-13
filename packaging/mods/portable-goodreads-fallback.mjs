@@ -51,7 +51,7 @@ const FETCH_REPLACEMENT = `      const requestSignal = authorRequestSignal(REQUE
       // a network error. A browser can still open the same page; retry the apex host
       // for rate limits, access denials, and transient upstream errors as well.
       const alternateUrl = url.replace(/^https:\\/\\/www\\.goodreads\\.com(?=\\/)/, 'https://goodreads.com');
-      if (res.status >= 400 && alternateUrl !== url && !signal?.aborted && !requestSignal.aborted) {
+      if ((res.status === 202 || res.status >= 400 || (res.ok && isWafChallenge(res.status, await res.clone().text()))) && alternateUrl !== url && !signal?.aborted && !requestSignal.aborted) {
         this.logger.warn('[goodreads_author] request to www.goodreads.com returned ' + res.status + '; retrying goodreads.com');
         res = await authorProviderFetch(alternateUrl, { headers, signal: requestSignal });
       }`;

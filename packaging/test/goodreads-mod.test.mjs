@@ -26,7 +26,7 @@ test('Goodreads provider retries network failures against the apex domain', () =
   assert.match(patched, /retrying goodreads\.com/);
   assert.match(patched, /const alternateUrl = url\.replace/);
   assert.match(patched, /res = await authorProviderFetch\(alternateUrl/);
-  assert.match(patched, /res\.status >= 400/);
+  assert.match(patched, /res\.status === 202 \|\| res\.status >= 400/);
   assert.match(patched, /returned .*res\.status.*retrying goodreads/);
 });
 
