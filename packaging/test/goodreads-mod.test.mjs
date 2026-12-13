@@ -8,14 +8,24 @@ const original = `    let refs = authorRefsFromAutocomplete(await this.fetchAuto
       await this.sleep(BETWEEN_REQUESTS_MS);
       refs = parseGoodreadsAuthorSearch(await this.fetchSearchPage(name, params.signal));
     }`;
+const fetchCall = `      const res = await authorProviderFetch(url, { headers, signal: authorRequestSignal(REQUEST_TIMEOUT_MS, signal) });`;
 
-test('Goodreads author lookup falls back after an autocomplete network failure and patch is idempotent', () => {
+test('Goodreads author lookup falls back after autocomplete and search failures and patch is idempotent', () => {
   const source = `async search(params: AuthorMetadataSearchParams) {\n${original}\n  }`;
   const patched = patchGoodreadsSearch(source);
   assert.match(patched, /portable Goodreads autocomplete fallback/);
   assert.match(patched, /if \(params\.signal\?\.aborted\) throw error/);
+  assert.match(patched, /author search failed; returning no candidates/);
   assert.match(patched, /parseGoodreadsAuthorSearch\(await this\.fetchSearchPage/);
   assert.equal(patchGoodreadsSearch(patched), patched);
+});
+
+test('Goodreads provider retries network failures against the apex domain', () => {
+  const source = `async search(params: AuthorMetadataSearchParams) {\n${original}\n  }\nasync fetchText() {\n${fetchCall}\n}`;
+  const patched = patchGoodreadsSearch(source);
+  assert.match(patched, /retrying goodreads\.com/);
+  assert.match(patched, /const alternateUrl = url\.replace/);
+  assert.match(patched, /res = await authorProviderFetch\(alternateUrl/);
 });
 
 test('Goodreads fallback patch fails closed if the upstream search hook changes', () => {

@@ -1,0 +1,10 @@
+# Optional Yandex Books metadata source for the portable BookOrbit build.
+# Run: docker compose -f packaging/yandex-books.compose.yml up -d
+services:
+  yandexbooks:
+    image: ghcr.io/bookorbit/yandexbooks-provider:0.1.0
+    container_name: bookorbit-yandexbooks
+    restart: unless-stopped
+    ports:
+      # Keep the metadata bridge reachable only from this computer.
+      - "127.0.0.1:18080:8080"

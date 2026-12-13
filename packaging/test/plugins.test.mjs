@@ -224,6 +224,7 @@ test('bundle verification: requires pinned plugins and their licence, and checks
     'Start-BookOrbit.cmd',
     'Stop-BookOrbit.cmd',
     'Update-BookOrbit.cmd',
+    'yandex-books.compose.yml',
     'README.txt',
     'LICENSE',
     'NOTICE',

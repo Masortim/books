@@ -44,6 +44,7 @@ export async function assembleBundle(ctx, state) {
   const launcherSource = path.join(ctx.packaging, 'launcher');
   const launcherTarget = mkdirp(path.join(dir, 'runtime', 'launcher'));
   for (const name of LAUNCHER_FILES) fs.copyFileSync(path.join(launcherSource, name), path.join(launcherTarget, name));
+  fs.copyFileSync(path.join(ctx.packaging, 'yandex-books.compose.yml'), path.join(dir, 'yandex-books.compose.yml'));
   for (const name of ['Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'Update-BookOrbit.cmd']) {
     // Batch files need CRLF line endings whatever the checkout produced.
     const text = fs.readFileSync(path.join(launcherSource, name), 'utf8').replace(/\r?\n/g, '\r\n');
@@ -126,7 +127,7 @@ export async function verifyBundle(ctx, bundle) {
 
   // 2. Required files.
   const required = ['app/dist/main.js', 'app/dist/scripts/migrate.js', 'app/public/index.html', 'app/migrations', 'app/locales',
-    ...LAUNCHER_FILES.map((name) => `runtime/launcher/${name}`), 'Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'Update-BookOrbit.cmd', 'README.txt', 'LICENSE', 'NOTICE', 'ADDITIONAL_TERMS.md', 'THIRD-PARTY-NOTICES.txt', 'build-info.json'];
+    ...LAUNCHER_FILES.map((name) => `runtime/launcher/${name}`), 'Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'Update-BookOrbit.cmd', 'yandex-books.compose.yml', 'README.txt', 'LICENSE', 'NOTICE', 'ADDITIONAL_TERMS.md', 'THIRD-PARTY-NOTICES.txt', 'build-info.json'];
   for (const entry of bundle.info.patches ?? []) {
     const rel = `app/patches/${path.basename(entry.file)}`;
     required.push(rel);
