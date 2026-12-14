@@ -23,11 +23,13 @@ function writtenFile(name) {
 
 test('Z-Library form starts on the published domain the operator asked for', () => {
   assert.deepEqual(ZLIBRARY_MIRRORS, [
-    'https://z-lib.sk',
-    'https://z-library.im',
-    'https://z-library.sk',
     'https://z-lib.fm',
     'https://libb.la',
+    'https://z-lib.cx',
+    'https://z-lib.mx',
+    'https://z-library.im',
+    'https://z-library.sk',
+    'https://z-lib.sk',
   ]);
   // The generated service takes the first entry as the starting address rather than repeating it.
   const service = writtenFile('PREFERENCE_SERVICE');
@@ -39,7 +41,7 @@ test('Z-Library form starts on the published domain the operator asked for', () 
 test('the address hint lists every other published domain', () => {
   const service = writtenFile('PREFERENCE_SERVICE');
   assert.match(service, /DOMAINS\.slice\(1\)\.join\(', '\)/, 'the hint must be built from the mirror list, not typed out');
-  for (const host of ['z-library.im', 'z-library.sk', 'z-lib.fm', 'libb.la']) {
+  for (const host of ['libb.la', 'z-lib.cx', 'z-lib.mx', 'z-library.im', 'z-library.sk', 'z-lib.sk']) {
     assert.ok(MOD_SOURCE.includes(`https://${host}`), `mirror ${host} is missing from the build`);
   }
 });
@@ -92,8 +94,8 @@ test('packaged instructions explain both ways to supply the account, and where t
   const start = readme.indexOf('Z-Library: «Версия актуальна»');
   assert.notEqual(start, -1, 'the Z-Library section disappeared from the packaged README');
   const section = readme.slice(start, readme.indexOf('\n\n', start));
-  assert.match(section, /https:\/\/z-lib\.sk/, 'the starting address is not documented');
-  for (const host of ['z-library.sk', 'z-library.im', 'z-lib.fm', 'libb.la']) {
+  assert.match(section, /https:\/\/z-lib\.fm/, 'the starting address is not documented');
+  for (const host of ['libb.la', 'z-lib.cx', 'z-lib.mx', 'z-library.im', 'z-library.sk', 'z-lib.sk']) {
     assert.ok(section.includes(host), `the packaged README omits ${host}`);
   }
   assert.match(section, /remix_userid/, 'the README does not say where the session code is found');
