@@ -308,22 +308,46 @@ test('each refusal from the login endpoint names its own cause', async () => {
   assert.doesNotMatch(wrongPassword.error, /declining this account/);
 });
 
-test('a session pair left in the credential field is caught before it is sent as a password', async () => {
+/**
+ * An operator's report: with an e-mail saved AND the cookie line pasted into the credential field
+ * (the README says "cookies как есть" is accepted), the pair was posted to /eapi/user/login as the
+ * password, the site answered 400 "Authorization failed", and the message blamed the login endpoint.
+ * A session pair authenticates every account call on its own, so it has to win over the e-mail field
+ * whatever spelling it was pasted in.
+ */
+test('a session pair in the credential field is used as a session, even with an e-mail saved', async () => {
   const plugin = (await import(`data:text/javascript,${encodeURIComponent(await rebuilt())}`)).default;
-  let requests = 0;
-  const host = route(() => { requests++; return json({ success: 1, user: { id: 1, remix_userkey: 'k' } }); });
 
-  // The field holds the account password when an e-mail is set and the session pair when it is not,
-  // so switching between the two without clearing it posts the pair as the password — which the site
-  // can only answer with the generic refusal.
-  const refused = await plugin.test(config({ credential: '123456:abcdefABC123', settings: { ebookFormats: 'epub', email: 'a@example.com' } }), host);
-  assert.equal(refused.success, false);
-  assert.match(refused.error, /credential field holds a remix_userid:remix_userkey pair/);
-  assert.equal(requests, 0, 'the pair was sent to the site anyway');
+  for (const [label, credential] of [
+    ['id:key', '1234567:abcdefABCDEF123456'],
+    ['cookie line', 'remix_userid=1234567; remix_userkey=abcdefABCDEF123456'],
+    ['two words', '1234567 abcdefABCDEF123456'],
+  ]) {
+    let logins = 0;
+    let cookieSeen = null;
+    const host = route(async (url) => {
+      if (url.endsWith('/eapi/user/login')) { logins++; return json({ success: 0, error: 'Authorization failed' }, 400); }
+      if (url.includes('/eapi/user/profile')) cookieSeen = true;
+      return json({ success: 1, user: { id: 1234567, remix_userkey: 'abcdefABCDEF123456', downloads_limit: 10, downloads_today: 0 }, books: [] });
+    });
+    const result = await plugin.test(config({ credential, settings: { ebookFormats: 'epub', email: 'reader@example.com' } }), host);
+    assert.equal(result.success, true, `${label}: ${result.error}`);
+    assert.equal(logins, 0, `${label}: the pair was sent to the login endpoint as a password`);
+    assert.ok(cookieSeen, `${label}: the session pair was not used for the account call`);
+  }
 
-  // A password that merely contains a colon is still a password and must go through.
-  const fine = await plugin.test(config({ credential: 'pass:word', settings: { ebookFormats: 'epub', email: 'b@example.com' } }), host);
-  assert.equal(fine.success, true, fine.error);
+  // A password that merely contains a colon or a space is still a password and must use the login.
+  for (const password of ['pass:word', 'correct horse']) {
+    let logins = 0;
+    const host = route(async (url) => {
+      if (url.endsWith('/eapi/user/login')) { logins++; return json({ success: 0, error: 'Authorization failed' }, 400); }
+      return json({ success: 1, user: { id: 1, remix_userkey: 'k' } });
+    });
+    const result = await plugin.test(config({ credential: password, settings: { ebookFormats: 'epub', email: 'reader@example.com' } }), host);
+    assert.equal(result.success, false);
+    assert.equal(logins, 1, `${password} was not treated as a password`);
+    assert.match(result.error, /login endpoint is declining this account/);
+  }
 });
 
 test('the notices file marks the plugin as modified, as the MIT licence requires', () => {
