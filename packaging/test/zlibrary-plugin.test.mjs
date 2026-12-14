@@ -29,27 +29,52 @@ import {
  */
 
 const PINNED_SHA256 = 'ea7b695308973cd4ef0165523ece56b29d2473c5752abc1c46422a96e9538ff1';
-const pinned = readPinnedPlugin();
+/**
+ * The publisher's pinned bytes, read by URL rather than kept in this repository: a second copy of a
+ * signed artifact is a second thing to keep in step with its signature.
+ */
+const PINNED_URL =
+  'https://raw.githubusercontent.com/orbit-plugins/bookorbit-plugins-extra/cd36dff78b6ea96dd6817fb699fd20561d658330/indexers/zlibrary/index.mjs';
 
-function readPinnedPlugin() {
-  // The build downloads the pinned publisher; these tests need the file itself. It is not in the
-  // repository (that would ship a second copy of a signed artifact), so the hash is what is pinned
-  // here and the fixture check below skips rather than pretends when the download is absent.
-  const candidates = [
-    process.env.BO_ZLIBRARY_PLUGIN,
-    '/tmp/plugins-extra/indexers/zlibrary/index.mjs',
-    '/tmp/bookorbit-plugins-extra/indexers/zlibrary/index.mjs',
-  ].filter(Boolean);
-  for (const file of candidates) {
-    if (!fs.existsSync(file)) continue;
-    const source = fs.readFileSync(file, 'utf8');
-    if (crypto.createHash('sha256').update(source, 'utf8').digest('hex') === PINNED_SHA256) return source;
+let pinnedCache;
+/**
+ * @returns {Promise<string>} the pinned file. Throws rather than skipping: these are the tests that
+ * prove the shipped plugin can search, so a silent skip is the failure mode worth ruling out.
+ */
+async function pinnedPlugin() {
+  if (pinnedCache) return pinnedCache;
+  if (process.env.BO_ZLIBRARY_PLUGIN) {
+    return (pinnedCache = verifyPinned(fs.readFileSync(process.env.BO_ZLIBRARY_PLUGIN, 'utf8'), process.env.BO_ZLIBRARY_PLUGIN));
   }
-  return null;
+  // A local checkout of the publisher, for offline runs.
+  for (const file of ['/tmp/plugins-extra/indexers/zlibrary/index.mjs']) {
+    if (fs.existsSync(file)) {
+      try {
+        return (pinnedCache = verifyPinned(fs.readFileSync(file, 'utf8'), file));
+      } catch { /* the checkout may be at another commit; fall through to the URL */ }
+    }
+  }
+  let response;
+  try {
+    response = await fetch(PINNED_URL);
+  } catch (error) {
+    throw new Error(
+      `cannot reach ${PINNED_URL} (${error.message}); set BO_ZLIBRARY_PLUGIN to the pinned file, ` +
+        'or run the suite after the plugins stage of packaging/build.mjs has downloaded it',
+    );
+  }
+  if (!response.ok) throw new Error(`cannot read the pinned Z-Library plugin: HTTP ${response.status} from ${PINNED_URL}`);
+  return (pinnedCache = verifyPinned(await response.text(), PINNED_URL));
 }
 
-function rebuilt() {
-  return rebuildZlibraryPlugin(pinned, PINNED_SHA256);
+function verifyPinned(source, from) {
+  const actual = crypto.createHash('sha256').update(source, 'utf8').digest('hex');
+  if (actual !== PINNED_SHA256) throw new Error(`${from} is not the pinned Z-Library plugin: ${actual}`);
+  return source;
+}
+
+async function rebuilt() {
+  return rebuildZlibraryPlugin(await pinnedPlugin(), PINNED_SHA256);
 }
 
 /** The smallest host a plugin needs, recording every request it is handed. */
@@ -135,14 +160,16 @@ function config(overrides = {}) {
 
 const query = { title: 'Dune', author: 'Frank Herbert', isbn13: null, limit: 5, mediaKind: 'ebook', language: null };
 
-test('the rebuild refuses anything that is not the pinned file', { skip: !pinned && 'the pinned plugin is not downloaded here' }, () => {
+test('the rebuild refuses anything that is not the pinned file', async () => {
+  const pinned = await pinnedPlugin();
   assert.throws(() => rebuildZlibraryPlugin(`${pinned}\n// edited`, PINNED_SHA256), /is not the pinned file/);
   // And it refuses a file it has already rebuilt: one pass, not a stack of them.
-  assert.throws(() => rebuildZlibraryPlugin(rebuilt(), PINNED_SHA256), /is not the pinned file/);
+  const rebuiltOnce = await rebuilt();
+  assert.throws(() => rebuildZlibraryPlugin(rebuiltOnce, PINNED_SHA256), /is not the pinned file/);
 });
 
-test('the rebuild changes only what it has to', { skip: !pinned && 'the pinned plugin is not downloaded here' }, () => {
-  const out = rebuilt();
+test('the rebuild changes only what it has to', async () => {
+  const out = await rebuilt();
   assert.ok(isRebuiltZlibraryPlugin(out));
   assert.match(out, new RegExp(`version: '${PLUGIN_VERSION.replace(/\./g, '\\.')}'`));
   // Everything the pinned plugin guarantees about logging, refusal handling and origin pinning is
@@ -162,8 +189,8 @@ test('the rebuild changes only what it has to', { skip: !pinned && 'the pinned p
   assert.equal(out.split('source: MOBILE_SOURCE_HEADER,').length - 1, 1);
 });
 
-test('every API request carries the header search requires', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
-  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+test('every API request carries the header search requires', async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(await rebuilt())}`)).default;
   const host = makeHost([() => json({ success: 1, books: [] })]);
   await plugin.search(query, config(), host);
   assert.equal(host.requests.length, 1);
@@ -173,8 +200,8 @@ test('every API request carries the header search requires', { skip: !pinned && 
   assert.equal(host.requests[0].init.redirect, 'manual');
 });
 
-test('a same-origin 307 is retried once with the body and the session kept', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
-  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+test('a same-origin 307 is retried once with the body and the session kept', async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(await rebuilt())}`)).default;
   // Exactly what z-lib.sk answers: a 307 to the same URL with the cookie the API then wants.
   const host = makeHost([
     () => wall('https://z-lib.sk/eapi/book/search'),
@@ -191,8 +218,8 @@ test('a same-origin 307 is retried once with the body and the session kept', { s
   assert.equal(host.requests[1].init.headers.source, 'android');
 });
 
-test('the connection test passes where the pinned plugin failed', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
-  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+test('the connection test passes where the pinned plugin failed', async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(await rebuilt())}`)).default;
   // What a live domain does: the profile answers, and the search the test probes for is walled by
   // exactly one same-origin redirect first.
   const host = makeHost([
@@ -206,8 +233,8 @@ test('the connection test passes where the pinned plugin failed', { skip: !pinne
   assert.match(result.indexerName, /7 of 10 downloads left today/);
 });
 
-test('a redirect to another origin is never followed', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
-  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+test('a redirect to another origin is never followed', async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(await rebuilt())}`)).default;
   const host = makeHost([() => wall('https://elsewhere.example/eapi/book/search')]);
   const error = await plugin.search(query, config(), host).catch((failure) => failure);
 
@@ -216,8 +243,8 @@ test('a redirect to another origin is never followed', { skip: !pinned && 'the p
   assert.match(error.message, /did not answer the account request/);
 });
 
-test('a redirect loop stops rather than spinning', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
-  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+test('a redirect loop stops rather than spinning', async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(await rebuilt())}`)).default;
   const host = makeHost([
     () => wall('https://z-lib.sk/eapi/book/search'),
     () => wall('https://z-lib.sk/eapi/book/search'),
@@ -228,8 +255,8 @@ test('a redirect loop stops rather than spinning', { skip: !pinned && 'the pinne
   assert.match(error.message, /did not answer the account request/);
 });
 
-test('the refusal message names the next step without repeating the site’s text', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
-  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+test('the refusal message names the next step without repeating the site’s text', async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(await rebuilt())}`)).default;
   const marker = 'remote-detail-that-must-not-be-logged';
   const host = route((url) =>
     url.endsWith('/eapi/user/login')
@@ -291,4 +318,20 @@ test('the fix summary is what the code does', () => {
   assert.equal(compare(PLUGIN_VERSION, '1.0.4'), -1);
   assert.equal(compare('1.0.4', PLUGIN_VERSION), 1);
   assert.match(PLUGIN_VERSION, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+});
+
+/**
+ * The build has to keep the result of installing the plugins. `assemble` reads `state.app.openPlugins`
+ * and refuses to build a bundle without it — which is exactly how a release failed once the rebuild
+ * was inlined into that call and the assignment went missing.
+ */
+test('the build assigns what installOpenPlugins returns, so assemble has something to assemble', () => {
+  const build = fs.readFileSync(new URL('../build.mjs', import.meta.url), 'utf8');
+  // The argument is itself a call (`installOpenPlugins(dir, rebuildOpenPlugins(source))`), so the
+  // statement is matched whole rather than up to the first closing parenthesis.
+  const install = build.match(/^\s*((?:state\.app\.openPlugins\s*=\s*)?installOpenPlugins\(.*\);)$/m);
+  assert.ok(install, 'build.mjs no longer calls installOpenPlugins()');
+  assert.match(install[1], /^state\.app\.openPlugins\s*=/, 'build.mjs calls installOpenPlugins() without keeping its result in state.app.openPlugins');
+  // And the rebuild is what it installs, so the shipped bytes are the fixed ones.
+  assert.match(install[1], /rebuildOpenPlugins\(pluginSource\)/);
 });
