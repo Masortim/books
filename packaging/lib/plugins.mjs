@@ -6,6 +6,8 @@ import { PLUGIN_VERSION, rebuildZlibraryPlugin } from '../mods/zlibrary-plugin.m
 import { log, mkdirp, rmrf, sh, writeJson } from './util.mjs';
 
 const TYPE_SLUG = /^[a-z0-9][a-z0-9-]{0,29}$/;
+/** What the notices file says about the one plugin this build rewrites (see ../mods/zlibrary-plugin.mjs). */
+const REBUILT_NOTICE = 'mobile source header and same-origin redirect handling (this package only)';
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const COMMIT = /^[a-f0-9]{40}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -217,7 +219,7 @@ export function rebuildOpenPlugins(source) {
     pinned.sha256 = sha256(Buffer.from(rebuilt, 'utf8'));
     pinned.version = PLUGIN_VERSION;
     // Carried into the notices file: MIT requires a modified copy to say that it is one.
-    pinned.rebuilt = 'mobile source header and same-origin redirect handling (this package only)';
+    pinned.rebuilt = REBUILT_NOTICE;
     log(`rebuilt open indexer plugin zlibrary ${PLUGIN_VERSION} (${pinned.sha256.slice(0, 12)}...)`);
   });
   return source;
@@ -233,7 +235,12 @@ export function installOpenPlugins(appDir, source) {
   // Keep the flat v1 manifest so older launchers seed and preserve plugins by slug as before.
   // Record the exact source for each group, not just the first repository's commit.
   const publishers = [];
-  const plugins = [];
+  // `manifest.json` has its own schema — the launcher validates the five fields below and rejects
+  // anything else — while the metadata build-info.json records carries one extra fact, `rebuilt`,
+  // for the notices file. They are written from the same loop so they cannot drift, and
+  // verifyBundle() compares the manifest against this projection, not the whole entry.
+  const manifestPlugins = [];
+  const metadataPlugins = [];
   for (const group of [source, ...(source.additional ?? [])]) {
     const { repository, commit } = group;
     const name = repoSlugFromUrl(repository).split('/')[1];
@@ -252,7 +259,9 @@ export function installOpenPlugins(appDir, source) {
       const targetFile = path.join(destination, ...plugin.file.split('/'));
       mkdirp(path.dirname(targetFile));
       fs.copyFileSync(sourceFile, targetFile, fs.constants.COPYFILE_EXCL);
-      plugins.push(plugin);
+      const { rebuilt, ...entry } = plugin;
+      manifestPlugins.push(entry);
+      metadataPlugins.push(rebuilt ? { ...entry, rebuilt } : entry);
     }
   }
 
@@ -262,7 +271,7 @@ export function installOpenPlugins(appDir, source) {
     commit: source.commit,
     apiVersion: source.apiVersion,
     publishers,
-    plugins,
+    plugins: manifestPlugins,
   };
   writeJson(path.join(destination, 'manifest.json'), manifest);
   return {
@@ -273,6 +282,6 @@ export function installOpenPlugins(appDir, source) {
     licenseFile: 'licenses/bookorbit-open-plugins-MIT.txt',
     licenseSha256: source.licenseSha256,
     publishers,
-    plugins,
+    plugins: metadataPlugins,
   };
 }
