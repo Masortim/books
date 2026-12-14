@@ -242,8 +242,9 @@ test('a redirect to another origin is never followed', async () => {
   const error = await plugin.search(query, config(), host).catch((failure) => failure);
 
   assert.equal(host.requests.length, 1, 'the session was sent to a host the operator did not configure');
-  // The plugin's own reading of that answer, unchanged: no API here.
-  assert.match(error.message, /did not answer the account request/);
+  // Still never followed, but the message now says so instead of blaming the domain: the operator is
+  // told that the address redirected elsewhere and that the redirect is why no session was sent.
+  assert.match(error.message, /redirected the account request to https:\/\/elsewhere\.example/);
 });
 
 test('a redirect loop stops rather than spinning', async () => {
@@ -255,7 +256,8 @@ test('a redirect loop stops rather than spinning', async () => {
   ]);
   const error = await plugin.search(query, config(), host).catch((failure) => failure);
   assert.ok(host.requests.length <= 3, `followed ${host.requests.length} hops`);
-  assert.match(error.message, /did not answer the account request/);
+  // A loop is the site's browser check, and the message says that rather than listing three causes.
+  assert.match(error.message, /redirect \(HTTP 307\) it did not resolve, which is its browser check/);
 });
 
 test('the refusal message names the next step without repeating the site’s text', async () => {
@@ -544,4 +546,38 @@ test('a bundle built from the rebuilt plugin passes verifyBundle end to end', as
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+/**
+ * Every answer that was not the API used to produce one sentence — "the configured base URL did not
+ * answer the account request. The domain may be blocked, or it may be serving its browser check" —
+ * whatever the site actually did. An operator read exactly that from https://ru.z-lib.sk/, where the
+ * address had answered and redirected elsewhere; nothing in the sentence said so, and the advice to
+ * try another domain or a VPN would not have changed anything.
+ */
+test('an answer that is not the API is attributed to what the site did, not to the domain', async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(await rebuilt())}`)).default;
+  // `route()` answers every hop the same way, which is what a wall does; `makeHost()` would run out
+  // of stubs after the first hop and answer 599, hiding the redirect this test is about.
+  // A fresh Response per request: the plugin reads the body, and a shared one is already consumed.
+  const answer = (make) => route(() => make());
+
+  // A redirect to another origin: the one action that helps is using that origin.
+  const elsewhere = await plugin.search(query, config(), answer(() => wall('https://z-library.ec/eapi/book/search'))).catch((failure) => failure);
+  assert.match(elsewhere.message, /redirected the account request to https:\/\/z-library\.ec/);
+  assert.match(elsewhere.message, /Enter that address as the base URL/);
+
+  // A redirect that does not resolve (a loop, or a wall that only sets a cookie): the browser check.
+  const loop = await plugin.search(query, config(), answer(() => wall('https://z-lib.sk/eapi/book/search'))).catch((failure) => failure);
+  assert.match(loop.message, /which is its browser check rather than the API/);
+
+  // 403: also what the host answers for a URL outside the source's allowlist, so it must not read as
+  // "the domain is blocked".
+  const forbidden = await plugin.search(query, config(), answer(() => new Response('Forbidden', { status: 403 }))).catch((failure) => failure);
+  assert.match(forbidden.message, /forbidden \(HTTP 403\)/);
+  assert.doesNotMatch(forbidden.message, /did not answer the account request/);
+
+  // A plain HTML wall keeps the original reading, which is right for it.
+  const html = await plugin.search(query, config(), answer(() => new Response('<html>Access Denied</html>', { status: 517 }))).catch((failure) => failure);
+  assert.match(html.message, /did not answer the account request/);
 });

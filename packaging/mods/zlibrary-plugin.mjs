@@ -282,7 +282,12 @@ export function refusalWasPatched(source) {
     source.includes('the credential field holds a remix_userid:remix_userkey pair, but an e-mail is set') &&
     source.includes('before trying again, because each attempt restarts the wait') &&
     // The bare login refusal is the one that told the operator to suspect a correct password.
-    !source.includes("throw host.fail('unauthorized', LOGIN_REFUSED);");
+    !source.includes("throw host.fail('unauthorized', LOGIN_REFUSED);") &&
+    // A non-JSON answer is attributed to the status and the redirect target, not to the domain.
+    source.includes('function nonApiAnswer(response, origin, path) {') &&
+    source.includes("throw host.fail('unreachable', nonApiAnswer(response, origin, path));") &&
+    source.includes('redirected the account request to') &&
+    source.includes('was forbidden (HTTP 403) without a reason');
 }
 
 /**
@@ -306,11 +311,68 @@ const PASSWORD_TO = `  const password = config.credential ?? '';
     );
   }`;
 
+/**
+ * The plugin answers every non-JSON reply with one sentence: "the configured base URL did not answer
+ * the account request. The domain may be blocked, or it may be serving its browser check." That is
+ * true of a dead domain and misleading for the two cases an operator reported from the same address:
+ * a 307 that leaves the origin (the site's browser check, or a front door that redirects to the
+ * country host the operator is already on) and a plain 403 — which is what the host answers when the
+ * URL it is asked to fetch is not in the source's allowlist, and is not the remote site answering at
+ * all. `apiCall` sees the status and the `location` header of every one of these and then throws them
+ * away, so the operator is told to try another domain, or a VPN, when neither would change anything.
+ *
+ * These two blocks are read as they are, not replaced: `refusalWasPatched()` proves they landed.
+ */
+const DIAGNOSE_HELPERS = `
+/** The first hop a redirect points at, without following it: for the message, not for the request. */
+function redirectTarget(response, origin, path) {
+  try {
+    const location = response.headers?.get?.('location');
+    return location ? new URL(location, \`\${origin}\${path}\`).href : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The sentence for an answer that was not the API. It names the one cause the status and the target
+ * actually support, instead of listing three the operator cannot tell apart or act on.
+ */
+function nonApiAnswer(response, origin, path) {
+  const { status } = response;
+  if (status >= 300 && status < 400) {
+    const target = redirectTarget(response, origin, path);
+    // A redirect is not a dead host: something answered, and said where to go instead.
+    if (target && target.startsWith('https://') && !target.startsWith(origin)) {
+      return \`the configured base URL redirected the account request to \${new URL(target).origin}, which this source does not send the session to. Enter that address as the base URL for Z-Library, or a domain that answers the API directly.\`;
+    }
+    return \`the site answered the account request with a redirect (HTTP \${status}) it did not resolve, which is its browser check rather than the API: try another published domain from the address hint, and if the site answers that one instead, a VPN is what changes the answer.\`;
+  }
+  // 403 is also what the host returns for a URL outside the source's allowlist, so it must not be
+  // reported as a blocked domain: the request may never have left the machine.
+  if (status === 403) {
+    return 'the account request was forbidden (HTTP 403) without a reason the site gave. If the address was just changed, save the source first and run the test again; otherwise the site is refusing this network or country, and the session pair is what gets through.';
+  }
+  return NO_API_RESPONSE;
+}
+`;
+
+const NON_JSON_FROM = `  const payload = response.status >= 300 && response.status < 400 ? null : parseJson(text);
+  if (!payload) throw host.fail('unreachable', NO_API_RESPONSE);`;
+
+const NON_JSON_TO = `  const payload = response.status >= 300 && response.status < 400 ? null : parseJson(text);
+  // Not JSON, so the API did not answer — but which kind of "did not answer" is in the response, and
+  // blaming the domain for all of them is what sent an operator to change a URL that was never wrong.
+  if (!payload) throw host.fail('unreachable', nonApiAnswer(response, origin, path));`;
+
 const SOURCE_REPLACEMENTS = [
   [NO_API_RESPONSE_FROM, NO_API_RESPONSE_TO],
   [REFUSAL_FROM, REFUSAL_TO],
   [LOGIN_CATCH_FROM, LOGIN_CATCH_TO],
   [PASSWORD_FROM, PASSWORD_TO],
+  // The helper definitions go in first, because the block that calls them replaces theirs by name.
+  [API_CALL_ANCHOR, `${DIAGNOSE_HELPERS.trim()}\n\n${API_CALL_ANCHOR}`],
+  [NON_JSON_FROM, NON_JSON_TO],
 ];
 
 /** What the rebuild promises, stated once for the packaging test and the docs. */
