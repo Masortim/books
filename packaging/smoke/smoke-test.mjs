@@ -721,8 +721,8 @@ async function main() {
     // fresh install otherwise asks for an address the operator has no way to know. It ships with no
     // credential: every search and download spends that account's daily allowance.
     const zlibrary = adapters.get('zlibrary');
-    expect(zlibrary?.defaultBaseUrl === 'https://z-lib.sk', `Z-Library form starts with ${JSON.stringify(zlibrary?.defaultBaseUrl)}`);
-    for (const host of ['z-library.sk', 'z-library.im', 'z-lib.fm', 'libb.la']) {
+    expect(zlibrary?.defaultBaseUrl === 'https://z-lib.fm', `Z-Library form starts with ${JSON.stringify(zlibrary?.defaultBaseUrl)}`);
+    for (const host of ['libb.la', 'z-lib.cx', 'z-lib.mx', 'z-library.im', 'z-library.sk', 'z-lib.sk']) {
       expect(String(zlibrary?.baseUrlHint ?? '').includes(host), `Z-Library address hint omits ${host}`);
     }
     // Creation uses BookOrbit's DNS/SSRF checks, so a particular domain need not resolve on CI.

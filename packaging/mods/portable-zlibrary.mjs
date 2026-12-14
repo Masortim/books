@@ -20,7 +20,7 @@ const PANEL = `${SETTINGS}/RequestIndexersPanel.vue`;
  * Where the form starts looking, in order. Every one of these was published by the site; none is
  * promised to answer, and the first is only a starting point.
  */
-export const ZLIBRARY_MIRRORS = ['https://z-lib.sk', 'https://z-library.im', 'https://z-library.sk', 'https://z-lib.fm', 'https://libb.la'];
+export const ZLIBRARY_MIRRORS = ['https://z-lib.fm', 'https://libb.la', 'https://z-lib.cx', 'https://z-lib.mx', 'https://z-library.im', 'https://z-library.sk', 'https://z-lib.sk'];
 
 const MIRRORS = ZLIBRARY_MIRRORS;
 
@@ -169,8 +169,8 @@ const catalogue: IndexerAdapterDescriptor = {
 describe('portable Z-Library preferences', () => {
   it('preselects a published mirror and lists the others in the address hint', () => {
     const [described] = withPortablePreferences([zlibrary]);
-    expect(described.defaultBaseUrl).toBe('https://z-lib.sk');
-    expect(PORTABLE_ZLIBRARY_MIRRORS[0]).toBe('https://z-lib.sk');
+    expect(described.defaultBaseUrl).toBe('https://z-lib.fm');
+    expect(PORTABLE_ZLIBRARY_MIRRORS[0]).toBe('https://z-lib.fm');
     for (const mirror of PORTABLE_ZLIBRARY_MIRRORS) expect(described.baseUrlHint).toContain(mirror);
     // The form gets an address and never a session: that belongs to the operator's own account.
     expect(JSON.stringify(described)).not.toMatch(/remix_userid\\s*[:=]\\s*[0-9a-f]{6,}/i);
@@ -262,7 +262,7 @@ export const portableZlibraryMod = {
         !panel.includes('credentialLabel') || !panel.includes('credentialBrief') ||
         !service.includes("const DEFAULT_DOMAIN = DOMAINS[0]") || !service.includes('PORTABLE_ZLIBRARY_MIRRORS') ||
         !readSource(srcDir, `${LOCALES}/ru.json`).text.includes('zlibrarySession') ||
-        !readSource(srcDir, SERVICE.replace('.service.ts', '.service.test.ts')).text.includes("toBe('https://z-lib.sk')")) {
+        !readSource(srcDir, SERVICE.replace('.service.ts', '.service.test.ts')).text.includes("toBe('https://z-lib.fm')")) {
       throw new Error(`[mod:${MOD_ID}] Z-Library setup form is missing`);
     }
   },
