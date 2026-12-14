@@ -129,6 +129,10 @@ const MESSAGES = {
     alreadyRunning: (u) => `BookOrbit уже запущен: ${u}`,
     alreadyStarting: 'BookOrbit уже запускается в другом окне. Подождите немного.',
     notRunning: 'BookOrbit не запущен.',
+    statusStarting: 'BookOrbit запускается — сервер ещё не отвечает. Подождите немного.',
+    statusUnresponsive:
+      'Лаунчер BookOrbit работает, но сервер не отвечает. Загляните в журнал сервера или перезапустите\n' +
+      'BookOrbit: остановите его (Stop-BookOrbit.cmd или закройте окно запуска) и запустите снова.',
     stopRequested: 'Отправлен запрос на остановку, жду завершения…',
     stopTimeout: 'Не удалось дождаться остановки. Закройте окно BookOrbit вручную.',
     statusRunning: (u) => `BookOrbit запущен: ${u}`,
@@ -150,7 +154,35 @@ const MESSAGES = {
     serverStartFailed: 'Сервер BookOrbit не запустился.',
     serverCrashed: (code) => `Сервер BookOrbit неожиданно завершился (код ${code}).`,
     seeLog: (p) => `Подробности в журнале: ${p}`,
-    lastLines: 'Последние строки журнала:',
+    serverExitTimeout:
+      `Сервер не ответил за ${Math.max(1, Math.round(startTimeoutMs() / 60000))} мин. При первом запуске антивирус может проверять файлы очень долго:\n` +
+      'дождитесь окончания проверки и запустите BookOrbit снова. Если в конце журнала есть строка\n' +
+      '«BookOrbit startup failed», причина указана сразу после неё.',
+    serverExitCode: (code, started = false) => {
+      const reason = {
+        '0': 'Сервер завершился сам, не сообщив об ошибке.',
+        '1': started
+          ? 'Сервер завершился из-за ошибки (причина в журнале выше).'
+          : 'Сервер сообщил об ошибке при запуске (причина в журнале выше).',
+        '5': 'Не удалось запустить программу: Node.js (runtime\\node) не может работать в этой папке.',
+        '7': 'Внутренняя ошибка Node.js: не хватает памяти. Закройте лишние программы и запустите снова.',
+        '9': 'Серверу не хватило памяти. Закройте лишние программы и запустите снова.',
+        '12': 'Сервер завершился из-за нехватки памяти кучи Node.js.',
+        '13': 'Сервер завершился: не удалось дождаться завершения внутренних задач.',
+        '134': 'Сервер аварийно завершился (сбой в программе).',
+        '3221225477': 'Сервер аварийно завершился из-за ошибки доступа к памяти (0xC0000005).\n' +
+          'Обычно это делает антивирус или повреждённый файл: распакуйте архив заново целиком\n' +
+          'в папку с латинским именем, добавьте её в исключения антивируса и запустите снова.',
+        '3221225725': 'Серверу не хватило памяти (переполнение стека). Закройте лишние программы.',
+        '3221225781': 'Не удалось загрузить библиотеку Windows (0xC0000135). Возможно, антивирус\n' +
+          'удалил файл: распакуйте архив заново и добавьте папку программы в исключения.',
+        '3221226505': 'Сервер аварийно завершился (0xC0000409). Обычно это делает антивирус:\n' +
+          'распакуйте архив заново и добавьте папку программы в исключения.',
+        '3221225794': 'Серверу не удалось выделить память (0xC0000142). Закройте лишние программы\n' +
+          'и запустите BookOrbit снова.',
+      }[String(code)];
+      return reason ?? `Сервер завершился с кодом ${code}.`;
+    },
     pressAnyKey: 'Нажмите любую клавишу, чтобы закрыть окно…',
     backupDone: (p) => `Резервная копия базы данных сохранена:\n  ${p}`,
     backupNote: 'Обложки и прочие файлы приложения лежат в папке data\\app — скопируйте её отдельно.',
@@ -248,6 +280,10 @@ const MESSAGES = {
     alreadyRunning: (u) => `BookOrbit is already running: ${u}`,
     alreadyStarting: 'BookOrbit is already starting in another window. Please wait.',
     notRunning: 'BookOrbit is not running.',
+    statusStarting: 'BookOrbit is starting - the server does not answer yet. Please wait a moment.',
+    statusUnresponsive:
+      'The BookOrbit launcher is running, but the server does not answer. Check the server log or\n' +
+      'restart BookOrbit: stop it (Stop-BookOrbit.cmd or close the launcher window) and start again.',
     stopRequested: 'Stop requested, waiting...',
     stopTimeout: 'Timed out waiting for BookOrbit to stop. Close its window manually.',
     statusRunning: (u) => `BookOrbit is running: ${u}`,
@@ -268,7 +304,35 @@ const MESSAGES = {
     serverStartFailed: 'The BookOrbit server did not start.',
     serverCrashed: (code) => `The BookOrbit server exited unexpectedly (code ${code}).`,
     seeLog: (p) => `See the log for details: ${p}`,
-    lastLines: 'Last log lines:',
+    serverExitTimeout:
+      `The server did not answer within ${Math.max(1, Math.round(startTimeoutMs() / 60000))} minutes. On the first start an antivirus scan can take a\n` +
+      'very long time: wait for it to finish and start BookOrbit again. If the log ends with a line\n' +
+      'that says "BookOrbit startup failed", the reason follows it immediately.',
+    serverExitCode: (code, started = false) => {
+      const reason = {
+        '0': 'The server exited on its own without reporting an error.',
+        '1': started
+          ? 'The server exited because of an error (see the log lines above).'
+          : 'The server reported a startup error (see the log lines above).',
+        '5': 'The program could not start: Node.js (runtime\\node) cannot run from this folder.',
+        '7': 'Internal Node.js error: out of memory. Close other programs and try again.',
+        '9': 'The server ran out of memory. Close other programs and try again.',
+        '12': 'The server ran out of Node.js heap memory.',
+        '13': 'The server exited because pending work did not finish in time.',
+        '134': 'The server crashed (abort).',
+        '3221225477': 'The server crashed with an access violation (0xC0000005).\n' +
+          'An antivirus or a damaged file usually causes this: extract the archive again into a\n' +
+          'folder with a Latin name, exclude it from the antivirus and start again.',
+        '3221225725': 'The server ran out of memory (stack overflow). Close other programs.',
+        '3221225781': 'A Windows library could not be loaded (0xC0000135). An antivirus may have\n' +
+          'removed a file: extract the archive again and exclude the program folder.',
+        '3221226505': 'The server crashed (0xC0000409). An antivirus usually causes this:\n' +
+          'extract the archive again and exclude the program folder.',
+        '3221225794': 'The server could not allocate memory (0xC0000142). Close other programs\n' +
+          'and start BookOrbit again.',
+      }[String(code)];
+      return reason ?? `The server exited with code ${code}.`;
+    },
     pressAnyKey: 'Press any key to close this window...',
     backupDone: (p) => `Database backup saved:\n  ${p}`,
     backupNote: 'Covers and other application files live in data\\app - copy that folder separately.',
@@ -823,10 +887,16 @@ function tailOfFile(file, maxLines = 25, maxBytes = 64 * 1024) {
     return [];
   }
 }
-/** Turns the server's JSON log lines into something a person can read. */
-function humanizeLogLine(line) {
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE = /\u001b\[[0-9;?]*[A-Za-z]/g;
+/**
+ * Turns the server's log lines into something a person can read. BookOrbit logs JSON in production
+ * and colourised text through pino-pretty in development; the console escapes only add noise here.
+ */
+export function humanizeLogLine(line) {
+  const plain = String(line).replace(ANSI_ESCAPE, '');
   try {
-    const entry = JSON.parse(line);
+    const entry = JSON.parse(plain);
     if (entry && typeof entry === 'object' && entry.msg !== undefined) {
       const context = entry.context ? `[${entry.context}] ` : '';
       return `${context}${entry.msg}`.slice(0, 600);
@@ -834,7 +904,29 @@ function humanizeLogLine(line) {
   } catch {
     // plain text line
   }
-  return line.slice(0, 600);
+  return plain.slice(0, 600);
+}
+
+/** Lines that mean the process died or gave up: they matter more than "job finished" chatter. */
+const FAILURE_LINE = /\b(error|errors|failed|failure|fatal|panic|exception|unhandled|cannot|can not|refused|denied)\b|\bE[A-Z]{3,}\b|"level":(50|60)|Не удалось|не запустил/i;
+/**
+ * The tail of the server log as a person should see it after the server failed: the newest failure
+ * lines with a little of their context, so a crash is not hidden behind a wall of idle job output.
+ * Plain tail when nothing looks like a failure, so an unexpected reason is still visible.
+ */
+export function failureTail(lines, limit = 25) {
+  const readable = lines.map((line) => humanizeLogLine(line));
+  const failures = readable.map((text, index) => (FAILURE_LINE.test(text) ? index : -1)).filter((index) => index >= 0);
+  if (failures.length === 0) return readable.slice(-limit);
+  // The first failure with its context: the process usually says what it was doing right before it.
+  const head = [];
+  for (let index = Math.max(0, failures[0] - 2); index <= Math.min(readable.length - 1, failures[0] + 2); index++) head.push(index);
+  // The last lines of the log as well: they are where a reader looks after the window closes, and
+  // they show whether anything happened at all after the failure.
+  const newest = readable.map((_, index) => index).slice(-5);
+  const budget = Math.max(0, limit - head.length - newest.length);
+  const chosen = new Set([...head, ...newest, ...failures.filter((index) => !head.includes(index) && !newest.includes(index)).slice(-budget)]);
+  return [...chosen].sort((a, b) => a - b).slice(0, limit).map((index) => readable[index]);
 }
 
 function rotateLog(file, maxBytes, keep = 3) {
@@ -1232,7 +1324,8 @@ function buildServerEnv(config, pgPort) {
   // Keep the raw Prowlarr credential out of the migration and server environments.
   // Connection defaults of some other PostgreSQL installation must not reach the server.
   for (const key of Object.keys(env)) {
-    if (/^(PG[A-Z]+|PROWLARR_.*|PORTABLE_PROWLARR_SEED)$/i.test(key)) delete env[key];
+    // PORTABLE_START_TIMEOUT_MS only paces the launcher's own health check.
+    if (/^(PG[A-Z]+|PROWLARR_.*|PORTABLE_PROWLARR_SEED|PORTABLE_START_TIMEOUT_MS)$/i.test(key)) delete env[key];
   }
 
   const info = readJson(FILE.buildInfo) ?? {};
@@ -1741,6 +1834,16 @@ async function startMain(options) {
 
   const existing = await becomeTheLauncher(config);
   if (existing === 'running') {
+    // "Already running" is only true when the server actually answers: a stuck launcher holding
+    // the folder must not be reported as a working BookOrbit, and opening its address would fail.
+    const lock = readLock();
+    const health = await httpGetJson(`${lock?.localUrl ?? localBaseUrl(config)}/api/v1/health`, 3000);
+    if (health.status !== 200) {
+      sayErr(t('statusUnresponsive'));
+      sayErr(t('seeLog', FILE.serverLog));
+      await pauseBeforeClosing(options);
+      return 1;
+    }
     say(t('alreadyRunning', config.appUrl));
     if (config.openBrowser && !options.noBrowser) openBrowser(config.appUrl);
     if (options.pause) await sleep(4000);
@@ -1780,6 +1883,7 @@ async function startMain(options) {
   const state = {
     stopping: false, stopRequested: false, server: null, serverExited: false, serverLog: null,
     pgStarted: false, prowlarr: null, prowlarrChild: null, exitCode: 0,
+    serverExitCode: null, serverClosed: null, serverStarted: false,
   };
   let resolveStop;
   const stopSignal = new Promise((resolve) => {
@@ -1897,10 +2001,12 @@ async function startMain(options) {
       logLine(`server exited code=${code} signal=${signal}`);
       if (!state.stopping) requestStop('server-exit');
     });
+    // 'exit' can fire before the last output has been read from the pipes; 'close' comes after.
+    state.serverClosed = new Promise((resolve) => server.once('close', resolve));
     writeLock({ pid: process.pid, state: 'starting', startedAt: new Date().toISOString(), root: ROOT, pgPort, serverPid: server.pid, prowlarr: state.prowlarr });
 
     const baseUrl = localBaseUrl(config);
-    const deadline = Date.now() + 180000;
+    const deadline = Date.now() + startTimeoutMs();
     let healthy = false;
     while (Date.now() < deadline && !state.serverExited) {
       const health = await httpGetJson(`${baseUrl}/api/v1/health`, 3000);
@@ -1917,9 +2023,12 @@ async function startMain(options) {
         await shutdown();
         return 0;
       }
-      throw new LauncherError(t('serverStartFailed'), { detail: tailOfFile(FILE.serverLog, 25).map(humanizeLogLine).join('\n'), logFile: FILE.serverLog });
+      // Unread output can still be in flight when the exit event fires: read it before reporting.
+      if (state.serverExited) await Promise.race([state.serverClosed, sleep(3000)]);
+      throw serverFailure(state, FILE.serverLog);
     }
     say(t('ok'));
+    state.serverStarted = true;
 
     const setupStatus = await httpGetJson(`${baseUrl}/api/v1/auth/setup-status`, 5000);
     const needsSetup = setupStatus.body?.needsSetup === true;
@@ -1958,11 +2067,12 @@ async function startMain(options) {
     clearInterval(stopFilePoll);
 
     if (reason === 'server-exit') {
+      // Read what the process wrote last before the shutdown below closes the log.
+      await Promise.race([state.serverClosed, sleep(3000)]);
       sayErr('');
       sayErr(t('serverCrashed', state.serverExitCode));
-      sayErr(t('lastLines'));
-      for (const line of tailOfFile(FILE.serverLog, 20)) sayErr(`  ${humanizeLogLine(line)}`);
-      sayErr(t('seeLog', FILE.serverLog));
+      sayErr('');
+      for (const line of serverFailureDetail(state)) sayErr(line);
       state.exitCode = 1;
     }
     await shutdown();
@@ -1986,6 +2096,67 @@ async function startMain(options) {
 // ---------------------------------------------------------------------------------------------
 // Other commands
 // ---------------------------------------------------------------------------------------------
+
+/**
+ * The lines shown under "the server did not start" / "the server exited": the log tail, what the
+ * exit code means when there is one, and the path of the complete log. Both failure paths use it,
+ * so a crash never explains less than a failed start.
+ */
+function serverFailureDetail(state, files = rotatedLogs(), { withLog = true } = {}) {
+  const lines = failureTail(serverLogTail(files), 25);
+  if (state.serverExited) {
+    // started: the server had already answered its health check, so this is a crash, not a bad start.
+    const reason = t('serverExitCode', state.serverExitCode, Boolean(state.serverStarted));
+    if (reason) lines.push('', reason);
+  } else {
+    // The process is still alive: it is not a crash, the health check simply ran out of time.
+    lines.push('', t('serverExitTimeout'));
+  }
+  // LauncherError already prints the log path; the crash path prints it here.
+  if (withLog) for (const file of files) lines.push('', t('seeLog', file));
+  return lines;
+}
+
+/**
+ * How long the server gets to answer its health check. Three minutes covers an antivirus scanning the
+ * folder on the first run; PORTABLE_START_TIMEOUT_MS shortens it for tests.
+ */
+function startTimeoutMs() {
+  return Number(process.env.PORTABLE_START_TIMEOUT_MS) || 180000;
+}
+
+/** The server log and its rotated predecessors, newest first: openServerLog keeps three of them. */
+function rotatedLogs(file = FILE.serverLog, keep = 3) {
+  const files = [file];
+  for (let index = 1; index <= keep; index++) files.push(`${file}.${index}`);
+  return files.filter((candidate) => { try { return fs.existsSync(candidate); } catch { return false; } });
+}
+
+/**
+ * The newest lines of the server log. A crash right after a rotation leaves the current file almost
+ * empty, so the rotated predecessor is read as well; nothing is duplicated.
+ */
+function serverLogTail(files, wanted = 120) {
+  const lines = [];
+  for (const file of files) {
+    const part = tailOfFile(file, wanted);
+    if (part.length === 0) continue;
+    // Each older file ends where the newer one begins only if the rotation happened mid-line.
+    while (lines.length > 0 && part.length > 0 && part[part.length - 1] === lines[0]) part.pop();
+    lines.unshift(...part);
+    if (lines.length >= wanted) break;
+  }
+  // Only this launch: the marker openServerLog writes first makes an older crash in the same file
+  // look like the cause of the current one.
+  const marker = lines.map((line, index) => (line.includes('launcher start =====') ? index : -1)).filter((index) => index >= 0).pop();
+  return (marker === undefined ? lines : lines.slice(marker + 1)).slice(-wanted);
+}
+
+/** The launcher error for a server that never answered its health check. */
+function serverFailure(state, logFile = FILE.serverLog) {
+  const detail = serverFailureDetail(state, rotatedLogs(logFile), { withLog: false }).join('\n');
+  return new LauncherError(t('serverStartFailed'), { detail, logFile });
+}
 
 async function stopMain() {
   ensureFolders();
@@ -2027,6 +2198,13 @@ async function statusMain() {
       if (lock.prowlarr && isPidAlive(lock.prowlarr.pid)) say(t('prowlarrUrl', lock.prowlarr.port));
       return 0;
     }
+  }
+  // A launcher that still holds the folder while the health check fails is not "not running":
+  // saying so sends the user hunting for a fault that is really a server still starting (or stuck).
+  if (lock && isPidAlive(lock.pid)) {
+    say(t(lock.state === 'running' ? 'statusUnresponsive' : 'statusStarting'));
+    say(t('seeLog', FILE.serverLog));
+    return 3;
   }
   say(t('notRunning'));
   return 3;

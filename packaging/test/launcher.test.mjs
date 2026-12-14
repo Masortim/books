@@ -12,9 +12,11 @@ import {
   applyPortableUpdate,
   createDriveLinks,
   defaultBrowseRoot,
+  failureTail,
   firewallRuleCommand,
   firewallRuleName,
   isPortableReleaseNewer,
+  humanizeLogLine,
   isRemoteBindHost,
   localIPv4Addresses,
   parseEnvText,
@@ -141,6 +143,92 @@ test('drive links: links drives and Books, refreshes stale links, and removes li
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+test('server failure report: JSON lines become readable text and terminal colour codes are removed', () => {
+  assert.equal(
+    humanizeLogLine('{"level":50,"context":"Bootstrap","msg":"BookOrbit startup failed:"}'),
+    '[Bootstrap] BookOrbit startup failed:',
+  );
+  // pino-pretty in a development run colours the level, the time and the message.
+  assert.equal(
+    humanizeLogLine('\u001b[32m[12:00:00.001]\u001b[39m \u001b[31mERROR\u001b[39m: cannot bind port'),
+    '[12:00:00.001] ERROR: cannot bind port',
+  );
+  assert.equal(humanizeLogLine('plain text'), 'plain text');
+});
+
+test('server failure report: a crash is not hidden behind idle job output', () => {
+  const idle = Array.from({ length: 60 }, (_, index) => `{"level":30,"msg":"job ${index} finished"}`);
+  const crash = [
+    '{"level":50,"msg":"BookOrbit startup failed:","context":"Bootstrap"}',
+    'Error: connect ECONNREFUSED 127.0.0.1:54329',
+    '    at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1611:16)',
+    ...idle,
+  ];
+  const tail = failureTail(crash, 25);
+  assert.ok(tail.some((line) => line.includes('BookOrbit startup failed')), tail.join('\n'));
+  assert.ok(tail.some((line) => line.includes('ECONNREFUSED')), tail.join('\n'));
+  assert.ok(tail.length <= 25, `unexpected length ${tail.length}`);
+  // The newest lines stay too: they are what a user reads at the end of the log.
+  assert.ok(tail.includes('job 59 finished'), tail.join('\n'));
+  // Oldest first, the way the log reads; the report is not re-sorted by relevance.
+  assert.equal(tail[0], '[Bootstrap] BookOrbit startup failed:');
+  assert.equal(tail[tail.length - 1], 'job 59 finished');
+});
+
+test('server failure report: idle-only logs fall back to the newest lines instead of an empty report', () => {
+  const log = Array.from({ length: 40 }, (_, index) => `line ${index}`);
+  assert.deepEqual(failureTail(log, 3), ['line 37', 'line 38', 'line 39']);
+  assert.deepEqual(failureTail([], 25), []);
+});
+
+test('start: a server that dies is reported with its own log lines and an explained exit code', { skip: process.platform === 'win32' && 'uses POSIX PostgreSQL stubs' }, (t) => {
+  // The exact failure the report is for: the window used to end with "did not start" and a tail of
+  // idle job output, while the real reason (the last line the server wrote) was never shown.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bookorbit-start-fail-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bin = path.join(root, 'runtime', 'pgsql', 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(path.join(root, 'runtime', 'launcher'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'app', 'dist', 'scripts'), { recursive: true });
+  for (const name of ['launcher.mjs', 'prowlarr.mjs', 'book-indexers.mjs', 'domain-health.mjs', 'server-preload.cjs']) {
+    fs.copyFileSync(new URL(`../launcher/${name}`, import.meta.url), path.join(root, 'runtime', 'launcher', name));
+  }
+  const script = (file, body) => {
+    fs.writeFileSync(path.join(bin, file), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  };
+  script('postgres', 'echo "postgres (PostgreSQL) 18.6"');
+  script('initdb', 'exit 0');
+  // A cluster that exists from the start: the launcher then skips initdb and only asks pg_ctl.
+  fs.mkdirSync(path.join(root, 'data', 'pgdata'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'data', 'pgdata', 'PG_VERSION'), '18\n');
+  script('pg_ctl', 'case "$1" in status) exit 3;; *) exit 0;; esac');
+  script('psql', 'echo 1');
+  fs.writeFileSync(path.join(root, 'app', 'dist', 'scripts', 'migrate.js'), 'process.exit(0);\n');
+  fs.writeFileSync(path.join(root, 'app', 'dist', 'main.js'), [
+    "process.stdout.write(JSON.stringify({ level: 30, context: 'InstanceLoader', msg: 'BookRequestModule dependencies initialized' }) + '\\n');",
+    "process.stdout.write(JSON.stringify({ level: 50, context: 'Bootstrap', msg: 'BookOrbit startup failed:' }) + '\\n');",
+    "process.stderr.write('Error: listen EADDRINUSE: address already in use 127.0.0.1:3999\\n');",
+    'setTimeout(() => process.exit(9), 50);',
+    '',
+  ].join('\n'));
+  fs.writeFileSync(path.join(root, 'build-info.json'), JSON.stringify({ appVersion: '3.12.0', postgresMajor: '18' }));
+
+  const result = spawnSync(process.execPath, [new URL('../launcher/launcher.mjs', import.meta.url).pathname, '--root', root, '--no-pause', '--no-browser'], {
+    encoding: 'utf8',
+    timeout: 120000,
+    env: { ...process.env, BOOKORBIT_LAUNCHER_LANG: 'ru', PORTABLE_START_TIMEOUT_MS: '5000' },
+  });
+  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
+  assert.equal(result.status, 1, output);
+  assert.match(output, /Сервер BookOrbit не запустился\./, output);
+  // The reason the server itself wrote, not a stray job line from the shared log file.
+  assert.match(output, /BookOrbit startup failed:/, output);
+  assert.match(output, /EADDRINUSE: address already in use 127\.0\.0\.1:3999/, output);
+  // The exit code is explained, and the full log is still pointed at.
+  assert.match(output, /Серверу не хватило памяти/, output);
+  assert.match(output, /data\/logs\/server\.log|data\\logs\\server\.log/, output);
 });
 
 test('drive links: never overwrites or deletes a real folder inside the browse root', () => {
