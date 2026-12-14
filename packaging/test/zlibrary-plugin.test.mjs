@@ -335,3 +335,50 @@ test('the build assigns what installOpenPlugins returns, so assemble has somethi
   // And the rebuild is what it installs, so the shipped bytes are the fixed ones.
   assert.match(install[1], /rebuildOpenPlugins\(pluginSource\)/);
 });
+
+/**
+ * `verifyBundle` compares `manifest.json` to a five-field projection of `build-info.json`, and the
+ * launcher validates the same five fields. So the manifest is a schema of its own: the `rebuilt`
+ * note that the notices file needs must not leak into it, or a release fails at the verify stage
+ * after the bundle is already assembled.
+ */
+test('the release manifest keeps its own schema while the notices still see the modification', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { rebuildOpenPlugins, installOpenPlugins } = await import('../lib/plugins.mjs');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zlibrary-manifest-'));
+  try {
+    const publisher = path.join(root, 'plugins');
+    fs.mkdirSync(path.join(publisher, 'indexers', 'zlibrary'), { recursive: true });
+    fs.writeFileSync(path.join(publisher, 'indexers', 'zlibrary', 'index.mjs'), await pinnedPlugin(), 'utf8');
+    fs.writeFileSync(path.join(publisher, 'LICENSE'), 'MIT License\n', 'utf8');
+
+    const hash = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    const source = {
+      repository: 'https://github.com/orbit-plugins/bookorbit-plugins-extra',
+      commit: 'c'.repeat(40),
+      apiVersion: 1,
+      directory: publisher,
+      licenseFile: path.join(publisher, 'LICENSE'),
+      licenseSha256: hash(path.join(publisher, 'LICENSE')),
+      plugins: [{ type: 'zlibrary', label: 'Z-Library', version: '1.0.3', file: PLUGIN_PATH, sha256: hash(path.join(publisher, PLUGIN_PATH)) }],
+    };
+
+    const metadata = installOpenPlugins(path.join(root, 'app'), rebuildOpenPlugins(source));
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'app', 'portable-plugins', 'manifest.json'), 'utf8'));
+
+    // What verifyBundle() builds from the metadata and compares with the manifest file.
+    const projection = metadata.plugins.map(({ type, label, version, file, sha256 }) => ({ type, label, version, file, sha256 }));
+    assert.deepEqual(manifest.plugins, projection, 'manifest.json and build-info.json disagree, so verify would fail');
+    assert.deepEqual(Object.keys(manifest.plugins[0]).sort(), ['file', 'label', 'sha256', 'type', 'version']);
+
+    // The facts the metadata still carries: the new version, the shipped bytes, and the notice.
+    assert.equal(metadata.plugins[0].version, PLUGIN_VERSION);
+    assert.equal(manifest.plugins[0].sha256, hash(path.join(root, 'app', 'portable-plugins', PLUGIN_PATH)));
+    assert.match(metadata.plugins[0].rebuilt, /same-origin redirect/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
