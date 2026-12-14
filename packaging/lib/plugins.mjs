@@ -2,6 +2,7 @@ import { createHash, createPublicKey, verify } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { PLUGIN_VERSION, rebuildZlibraryPlugin } from '../mods/zlibrary-plugin.mjs';
 import { log, mkdirp, rmrf, sh, writeJson } from './util.mjs';
 
 const TYPE_SLUG = /^[a-z0-9][a-z0-9-]{0,29}$/;
@@ -191,6 +192,35 @@ async function fetchPublisher(spec, directory, apiVersion, seen) {
   }
 
   return { repository, commit, apiVersion, directory, licenseFile, licenseSha256, noticesSha256: spec.noticesSha256, plugins };
+}
+
+/**
+ * Applies the one plugin fix this build owns, to the verified bytes on disk.
+ *
+ * The Z-Library plugin's own connection test cannot pass against a live domain: the site refuses
+ * `/eapi/book/search` without the header its mobile apps send, and answers a same-origin redirect
+ * the plugin declines to follow by design. Both are fixed in `packaging/mods/zlibrary-plugin.mjs`,
+ * which checks the pinned SHA-256 before rewriting anything, so a silent upstream change stops the
+ * build instead of shipping a plugin that fails on the operator's first search.
+ */
+export function rebuildOpenPlugins(source) {
+  const groups = [source, ...(source.additional ?? [])];
+  groups.forEach((group, index) => {
+    const pinned = group.plugins.find((plugin) => plugin.type === 'zlibrary');
+    if (!pinned) return;
+    const directory = index === 0 ? source.directory : `${source.directory}-${index}`;
+    const file = path.join(directory, ...pinned.file.split('/'));
+    const rebuilt = rebuildZlibraryPlugin(fs.readFileSync(file, 'utf8'), pinned.sha256);
+    fs.writeFileSync(file, rebuilt, 'utf8');
+    // `installOpenPlugins` writes the manifest the launcher seeds from, so the new bytes and the
+    // version travel on the same entry rather than in a second list.
+    pinned.sha256 = sha256(Buffer.from(rebuilt, 'utf8'));
+    pinned.version = PLUGIN_VERSION;
+    // Carried into the notices file: MIT requires a modified copy to say that it is one.
+    pinned.rebuilt = 'mobile source header and same-origin redirect handling (this package only)';
+    log(`rebuilt open indexer plugin zlibrary ${PLUGIN_VERSION} (${pinned.sha256.slice(0, 12)}...)`);
+  });
+  return source;
 }
 
 /** Copy verified plugins into the application bundle; the launcher seeds them into writable app data. */

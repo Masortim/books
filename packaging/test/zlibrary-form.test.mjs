@@ -101,4 +101,8 @@ test('packaged instructions explain both ways to supply the account, and where t
   assert.match(section, /зашифрованном/, 'the README does not say the fields are stored encrypted');
   // It must not still tell the operator that a trusted address has to be found by hand.
   assert.doesNotMatch(section, /укажите доверенный HTTPS-адрес/);
+  // A failing test is not a bad address: the section has to say what it actually means, and that
+  // the bundled plugin is a modified copy rather than the signed release under its own version.
+  assert.match(section, /доработанная копия подписанного выпуска 1\.0\.3/, 'the README does not say the plugin was modified');
+  assert.match(section, /VPN/, 'the README does not name the network cause');
 });

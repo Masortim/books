@@ -14,7 +14,7 @@ import { buildApp, cachedAppMatchesUpstream, fetchUpstream, setupToolchain } fro
 import { assembleBundle, packageBundle, verifyBundle } from './lib/bundle.mjs';
 import { writeReport } from './lib/report.mjs';
 import { buildRuntime } from './lib/runtime.mjs';
-import { fetchOpenPlugins, installOpenPlugins } from './lib/plugins.mjs';
+import { fetchOpenPlugins, installOpenPlugins, rebuildOpenPlugins } from './lib/plugins.mjs';
 import { IS_WIN, directoryStats, hashFile, log, mkdirp, readJson, setLogDirectory, sh, writeJson } from './lib/util.mjs';
 import { listModEngineFiles } from './mods/index.mjs';
 
@@ -152,8 +152,10 @@ async function main() {
       }
 
       // The package contains verified plugin entrypoints. The portable launcher seeds these into
-      // writable app data without overwriting plugins a user already installed or updated.
-      state.app.openPlugins = installOpenPlugins(ctx.paths.app, pluginSource);
+      // writable app data without overwriting plugins a user already installed or updated. The
+      // Z-Library one is rebuilt from the verified bytes first, so a plugin fix ships as a reviewed
+      // change rather than at install time (see packaging/mods/zlibrary-plugin.mjs).
+      installOpenPlugins(ctx.paths.app, rebuildOpenPlugins(pluginSource));
       const stats = directoryStats(ctx.paths.app);
       state.app.files = stats.files;
       state.app.bytes = stats.bytes;

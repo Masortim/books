@@ -1,0 +1,294 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import test from 'node:test';
+
+import { renderNotices } from '../lib/docs.mjs';
+import {
+  PLUGIN_PATH,
+  PLUGIN_VERSION,
+  ZLIBRARY_FIX_SUMMARY,
+  isRebuiltZlibraryPlugin,
+  rebuildZlibraryPlugin,
+} from '../mods/zlibrary-plugin.mjs';
+
+/**
+ * The bundled Z-Library plugin could not pass its own connection test against a live domain, and the
+ * two reasons are fixed by the rebuild these tests pin:
+ *
+ *   1. `/eapi/book/search` is refused with HTTP 400 "Access denied" unless the request carries the
+ *      `source: android` header the site's mobile apps send. The profile endpoint does not care, so
+ *      the failure landed on the test's second request and read as a bad base URL.
+ *   2. A 307 to the *same* URL plus a Set-Cookie is how the primary domains hand out the cookie the
+ *      API needs. The plugin asks for `redirect: 'manual'` so that no credential ever follows a hop
+ *      to another host, and so it has to follow that one hop itself.
+ *
+ * The pinned file cannot be edited in the repository: its SHA-256 and Ed25519 signature are what the
+ * update channel verifies. So the rebuild is a pure function of the pinned bytes, tested here against
+ * the pinned hash and against a stub host that reproduces both failures.
+ */
+
+const PINNED_SHA256 = 'ea7b695308973cd4ef0165523ece56b29d2473c5752abc1c46422a96e9538ff1';
+const pinned = readPinnedPlugin();
+
+function readPinnedPlugin() {
+  // The build downloads the pinned publisher; these tests need the file itself. It is not in the
+  // repository (that would ship a second copy of a signed artifact), so the hash is what is pinned
+  // here and the fixture check below skips rather than pretends when the download is absent.
+  const candidates = [
+    process.env.BO_ZLIBRARY_PLUGIN,
+    '/tmp/plugins-extra/indexers/zlibrary/index.mjs',
+    '/tmp/bookorbit-plugins-extra/indexers/zlibrary/index.mjs',
+  ].filter(Boolean);
+  for (const file of candidates) {
+    if (!fs.existsSync(file)) continue;
+    const source = fs.readFileSync(file, 'utf8');
+    if (crypto.createHash('sha256').update(source, 'utf8').digest('hex') === PINNED_SHA256) return source;
+  }
+  return null;
+}
+
+function rebuilt() {
+  return rebuildZlibraryPlugin(pinned, PINNED_SHA256);
+}
+
+/** The smallest host a plugin needs, recording every request it is handed. */
+function makeHost(responses) {
+  const requests = [];
+  const logs = [];
+  return {
+    requests,
+    logs,
+    logger: { log: (line) => logs.push(line), warn: (line) => logs.push(line) },
+    buildSearchText: (query) => [query.title, query.author].filter(Boolean).join(' '),
+    saveCredential: async () => undefined,
+    fail: (failure, message) => Object.assign(new Error(`Z-Library: ${message}`), { failure }),
+    fetch: async (url, init) => {
+      requests.push({ url, init });
+      return responses[requests.length - 1]?.(url, init) ?? new Response('', { status: 599 });
+    },
+  };
+}
+
+/**
+ * BookOrbit's `compareVersions`, copied from the server so this test fails if the bundled version
+ * stops sorting where the update check needs it to.
+ */
+function compare(left, right) {
+  const parse = (value) => {
+    const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(value);
+    return match ? [match[1], match[2], match[3], match[4]] : null;
+  };
+  const a = parse(left);
+  const b = parse(right);
+  if (!a || !b) return 0;
+  for (let index = 0; index < 3; index += 1) {
+    const difference = Number(a[index]) - Number(b[index]);
+    if (difference !== 0) return Math.sign(difference);
+  }
+  if (!a[3] && b[3]) return 1;
+  if (a[3] && !b[3]) return -1;
+  if (!a[3] && !b[3]) return 0;
+  const leftParts = a[3].split('.');
+  const rightParts = b[3].split('.');
+  for (let index = 0; index < Math.max(leftParts.length, rightParts.length); index += 1) {
+    if (leftParts[index] === undefined) return -1;
+    if (rightParts[index] === undefined) return 1;
+    if (leftParts[index] === rightParts[index]) continue;
+    if (/^\d+$/.test(leftParts[index]) && /^\d+$/.test(rightParts[index])) return Math.sign(Number(leftParts[index]) - Number(rightParts[index]));
+    return leftParts[index] < rightParts[index] ? -1 : 1;
+  }
+  return 0;
+}
+
+/** A host that answers by URL, for the cases where the order of requests is not the point. */
+function route(responder) {
+  const requests = [];
+  const logs = [];
+  return {
+    requests,
+    logs,
+    logger: { log: (line) => logs.push(line), warn: (line) => logs.push(line) },
+    buildSearchText: (query) => [query.title, query.author].filter(Boolean).join(' '),
+    saveCredential: async () => undefined,
+    fail: (failure, message) => Object.assign(new Error(`Z-Library: ${message}`), { failure }),
+    fetch: async (url, init) => {
+      requests.push({ url, init });
+      return responder(url, init);
+    },
+  };
+}
+
+const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+const wall = (location) => new Response('<html><center>DiamWall</center></html>', { status: 307, headers: { location } });
+
+function config(overrides = {}) {
+  return {
+    id: 41,
+    name: 'Z-Library',
+    baseUrl: 'https://z-lib.sk',
+    credential: 'remix_userid=12345678; remix_userkey=0123456789abcdef0123456789abcdef',
+    settings: { ebookFormats: 'epub', email: '' },
+    ...overrides,
+  };
+}
+
+const query = { title: 'Dune', author: 'Frank Herbert', isbn13: null, limit: 5, mediaKind: 'ebook', language: null };
+
+test('the rebuild refuses anything that is not the pinned file', { skip: !pinned && 'the pinned plugin is not downloaded here' }, () => {
+  assert.throws(() => rebuildZlibraryPlugin(`${pinned}\n// edited`, PINNED_SHA256), /is not the pinned file/);
+  // And it refuses a file it has already rebuilt: one pass, not a stack of them.
+  assert.throws(() => rebuildZlibraryPlugin(rebuilt(), PINNED_SHA256), /is not the pinned file/);
+});
+
+test('the rebuild changes only what it has to', { skip: !pinned && 'the pinned plugin is not downloaded here' }, () => {
+  const out = rebuilt();
+  assert.ok(isRebuiltZlibraryPlugin(out));
+  assert.match(out, new RegExp(`version: '${PLUGIN_VERSION.replace(/\./g, '\\.')}'`));
+  // Everything the pinned plugin guarantees about logging, refusal handling and origin pinning is
+  // still there, unchanged, because only one call was redirected through the new helper.
+  for (const kept of [
+    "const NO_API_RESPONSE =",
+    "if (status === 401 || status === 403 || /log ?in|auth|credential|password|session|user ?key|access denied/i.test(message)) {",
+    'function accountOrigin(config, host) {',
+    "const session = { cookie: `remix_userid=${id}; remix_userkey=${key}` };",
+    '.slice(0, MAX_REFUSAL_CHARS)',
+  ]) {
+    assert.ok(out.includes(kept), `the rebuild dropped upstream code: ${kept}`);
+  }
+  // The manual redirect policy is the whole reason the hop is followed by hand; a `follow` here
+  // would send the session cookie wherever a redirect pointed.
+  assert.ok(!out.includes("redirect: 'follow'"));
+  assert.equal(out.split('source: MOBILE_SOURCE_HEADER,').length - 1, 1);
+});
+
+test('every API request carries the header search requires', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+  const host = makeHost([() => json({ success: 1, books: [] })]);
+  await plugin.search(query, config(), host);
+  assert.equal(host.requests.length, 1);
+  assert.equal(host.requests[0].init.headers.source, 'android');
+  // And the same request still carries everything it carried before.
+  assert.equal(host.requests[0].init.headers.Cookie, config().credential);
+  assert.equal(host.requests[0].init.redirect, 'manual');
+});
+
+test('a same-origin 307 is retried once with the body and the session kept', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+  // Exactly what z-lib.sk answers: a 307 to the same URL with the cookie the API then wants.
+  const host = makeHost([
+    () => wall('https://z-lib.sk/eapi/book/search'),
+    () => json({ success: 1, books: [{ id: 7, hash: 'ab12cd', title: 'Dune', extension: 'epub', filesize: 1024 }] }),
+  ]);
+  const releases = await plugin.search(query, config(), host);
+
+  assert.equal(releases.length, 1, 'the search behind the redirect wall was not reached');
+  assert.equal(host.requests.length, 2);
+  assert.equal(host.requests[1].url, 'https://z-lib.sk/eapi/book/search');
+  assert.equal(host.requests[1].init.method, 'POST', '307 promises the method, so it has to be replayed as a POST');
+  assert.equal(host.requests[1].init.body, host.requests[0].init.body, 'the form body was dropped on the hop');
+  assert.equal(host.requests[1].init.headers.Cookie, config().credential, 'the session was dropped on the hop');
+  assert.equal(host.requests[1].init.headers.source, 'android');
+});
+
+test('the connection test passes where the pinned plugin failed', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+  // What a live domain does: the profile answers, and the search the test probes for is walled by
+  // exactly one same-origin redirect first.
+  const host = makeHost([
+    () => json({ success: 1, user: { downloads_limit: 10, downloads_today: 3 } }),
+    () => wall('https://z-lib.sk/eapi/book/search'),
+    () => json({ success: 1, books: [] }),
+  ]);
+  const result = await plugin.test(config(), host);
+
+  assert.equal(result.success, true, `the pinned failure came back: ${result.error}`);
+  assert.match(result.indexerName, /7 of 10 downloads left today/);
+});
+
+test('a redirect to another origin is never followed', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+  const host = makeHost([() => wall('https://elsewhere.example/eapi/book/search')]);
+  const error = await plugin.search(query, config(), host).catch((failure) => failure);
+
+  assert.equal(host.requests.length, 1, 'the session was sent to a host the operator did not configure');
+  // The plugin's own reading of that answer, unchanged: no API here.
+  assert.match(error.message, /did not answer the account request/);
+});
+
+test('a redirect loop stops rather than spinning', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+  const host = makeHost([
+    () => wall('https://z-lib.sk/eapi/book/search'),
+    () => wall('https://z-lib.sk/eapi/book/search'),
+    () => wall('https://z-lib.sk/eapi/book/search'),
+  ]);
+  const error = await plugin.search(query, config(), host).catch((failure) => failure);
+  assert.ok(host.requests.length <= 3, `followed ${host.requests.length} hops`);
+  assert.match(error.message, /did not answer the account request/);
+});
+
+test('the refusal message names the next step without repeating the site’s text', { skip: !pinned && 'the pinned plugin is not downloaded here' }, async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(rebuilt())}`)).default;
+  const marker = 'remote-detail-that-must-not-be-logged';
+  const host = route((url) =>
+    url.endsWith('/eapi/user/login')
+      ? json({ success: 1, user: { id: 12345678, remix_userkey: '0123456789abcdef0123456789abcdef' } })
+      : json({ success: 0, error: `Unexpected response ${marker}` }, 400),
+  );
+  // With an e-mail set the plugin logs in first, so the refusal comes from the password path.
+  const error = await plugin.search(query, config({ credential: 'secret', settings: { ebookFormats: 'epub', email: 'reader@example.com' } }), host).catch((failure) => failure);
+
+  assert.ok(error.message.includes('HTTP 400'), error.message);
+  assert.ok(!error.message.includes(marker), 'the site’s own text was echoed back');
+  assert.ok(/remix_userid:remix_userkey/.test(error.message), 'the message does not say what to try instead');
+  assert.ok(!host.logs.some((line) => line.includes(marker)));
+});
+
+test('the notices file marks the plugin as modified, as the MIT licence requires', () => {
+  const notices = renderNotices({
+    appVersion: 'v3.12.0',
+    builtAt: '2026-12-13T00:00:00Z',
+    patches: [],
+    components: [],
+    tools: {},
+    upstream: { repository: 'https://github.com/bookorbit/bookorbit', commit: 'b'.repeat(40) },
+    openPlugins: {
+      repository: 'https://github.com/orbit-plugins/bookorbit-plugins-extra',
+      commit: 'c'.repeat(40),
+      apiVersion: 1,
+      licenseFile: 'licenses/bookorbit-open-plugins-MIT.txt',
+      plugins: [{ type: 'zlibrary', label: 'Z-Library', version: PLUGIN_VERSION, sha256: 'a'.repeat(64), rebuilt: 'mobile source header and same-origin redirect handling (this package only)' }],
+    },
+  }, []);
+
+  assert.match(notices, new RegExp(`Z-Library \\(zlibrary\\) ${PLUGIN_VERSION.replace(/\./g, '\\.')}`));
+  assert.match(notices, /Modified for this package:/);
+  assert.match(notices, /every \/eapi request now carries the source header/);
+  // A plugin that was not rebuilt must not be labelled as modified.
+  const untouched = renderNotices({
+    appVersion: 'v3.12.0',
+    builtAt: '2026-12-13T00:00:00Z',
+    patches: [],
+    components: [],
+    tools: {},
+    upstream: { repository: 'https://github.com/bookorbit/bookorbit', commit: 'b'.repeat(40) },
+    openPlugins: { repository: 'https://github.com/orbit-plugins/bookorbit-plugins-extra', commit: 'c'.repeat(40), apiVersion: 1, licenseFile: 'l',
+      plugins: [{ type: 'libgen', label: 'Library Genesis', version: '2.3.0', sha256: 'd'.repeat(64) }] },
+  }, []);
+  assert.doesNotMatch(untouched, /Modified for this package:/);
+});
+
+test('the fix summary is what the code does', () => {
+  assert.equal(ZLIBRARY_FIX_SUMMARY.length, 3);
+  assert.match(ZLIBRARY_FIX_SUMMARY[0], /source: android/);
+  assert.match(ZLIBRARY_FIX_SUMMARY[2], /never followed/);
+  assert.equal(PLUGIN_PATH, 'indexers/zlibrary/index.mjs');
+  assert.equal(PLUGIN_VERSION, '1.0.4-portable.1');
+  // BookOrbit's update check compares the signed manifest's 1.0.3 with this: it has to sort above
+  // that (no "update" back to the broken plugin) and below 1.0.4 (a real release still installs).
+  assert.equal(compare(PLUGIN_VERSION, '1.0.3'), 1);
+  assert.equal(compare(PLUGIN_VERSION, '1.0.4'), -1);
+  assert.equal(compare('1.0.4', PLUGIN_VERSION), 1);
+  assert.match(PLUGIN_VERSION, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+});
