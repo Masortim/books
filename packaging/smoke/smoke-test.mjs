@@ -717,6 +717,14 @@ async function main() {
       expect(adapter?.delivery === 'file' && adapter.mediaKinds.includes('ebook'), `${type} not usable for direct ebook downloads`);
       expect(adapter.requiresCredential === (type === 'zlibrary'), `unexpected credential policy: ${type}`);
     }
+    // The Z-Library form ships with a starting address and the other published domains, because a
+    // fresh install otherwise asks for an address the operator has no way to know. It ships with no
+    // credential: every search and download spends that account's daily allowance.
+    const zlibrary = adapters.get('zlibrary');
+    expect(zlibrary?.defaultBaseUrl === 'https://z-lib.sk', `Z-Library form starts with ${JSON.stringify(zlibrary?.defaultBaseUrl)}`);
+    for (const host of ['z-library.sk', 'z-library.im', 'z-lib.fm', 'libb.la']) {
+      expect(String(zlibrary?.baseUrlHint ?? '').includes(host), `Z-Library address hint omits ${host}`);
+    }
     // Creation uses BookOrbit's DNS/SSRF checks, so a particular domain need not resolve on CI.
     const configured = await api('GET', '/admin/request-indexers');
     expect(configured.status === 200 && Array.isArray(configured.json?.indexers), 'cannot list direct book sources');
