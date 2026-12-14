@@ -605,3 +605,36 @@ test('an answer that is not the API is attributed to what the site did, not to t
   const html = await plugin.search(query, config(), answer(() => new Response('<html>Access Denied</html>', { status: 517 }))).catch((failure) => failure);
   assert.match(html.message, /did not answer the account request/);
 });
+
+/**
+ * DiamWall's gate answers a 307 back to the same URL together with a cookie (a __diamwall cookie on
+ * the live site), and only a retry that sends that cookie back gets the API. Replaying the request
+ * with the original session and nothing else kept bouncing off the wall until the hop limit, which
+ * read as "the site answered with a redirect it did not resolve" while the address was fine.
+ */
+test('the cookie a same-origin 307 sets is sent back on the retry and on later calls', async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(await rebuilt())}`)).default;
+  const ID = '1234567';
+  let issued = false;
+  const host = route((url, init) => {
+    if (!issued) {
+      issued = true;
+      return new Response('', { status: 307, headers: { location: url, 'set-cookie': '__diamwall=abc123; Path=/; HttpOnly' } });
+    }
+    const cookie = init.headers.Cookie ?? '';
+    if (!cookie.includes('__diamwall=abc123')) {
+      return new Response('', { status: 307, headers: { location: url, 'set-cookie': '__diamwall=abc123; Path=/; HttpOnly' } });
+    }
+    if (url.includes('/eapi/book/search')) {
+      return json({ success: 1, books: [{ id: 7, hash: 'ab12cd', title: 'Dune', extension: 'epub', filesize: 1024 }] });
+    }
+    return json({ success: 1, user: { id: 1, downloads_limit: 10, downloads_today: 0 } });
+  });
+
+  const releases = await plugin.search(query, config(), host);
+  assert.equal(releases.length, 1, 'the search behind the wall was not reached');
+  assert.ok(host.requests.some((r) => (r.init.headers.Cookie ?? '').includes('__diamwall=abc123')), 'the handshake cookie was never sent back');
+  // The session still goes with it, and only to this origin.
+  assert.ok(host.requests.every((r) => new URL(r.url).host === 'z-lib.sk'));
+  assert.ok(host.requests.some((r) => (r.init.headers.Cookie ?? '').includes('remix_userid=1234567')));
+});

@@ -77,22 +77,60 @@ const MOBILE_SOURCE_HEADER = 'android';
  */
 const SAME_ORIGIN_REDIRECTS = 2;
 
+/** Cookies the site sets on a response for this origin, sent back on the next request to it. */
+const cookiesByOrigin = new Map();
+
+/**
+ * DiamWall's gate answers a 307 back to the same URL together with a cookie, and only a retry that
+ * sends that cookie back gets past the wall. The session pair is never stored here: it is passed in
+ * explicitly on every call, so two accounts on one origin cannot share it.
+ */
+function rememberCookies(origin, response) {
+  const values = typeof response.headers?.getSetCookie === 'function'
+    ? response.headers.getSetCookie()
+    : [response.headers?.get?.('set-cookie')].filter(Boolean);
+  for (const line of values) {
+    for (const part of String(line).split(/,(?=[ ]*[^;,=]+=)/)) {
+      const pair = part.split(';')[0].trim();
+      const eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      if (name === 'remix_userid' || name === 'remix_userkey') continue;
+      const jar = cookiesByOrigin.get(origin) ?? new Map();
+      jar.set(name, pair.slice(eq + 1).trim());
+      cookiesByOrigin.set(origin, jar);
+    }
+  }
+}
+
+function cookieHeader(origin, session) {
+  const parts = [];
+  const jar = cookiesByOrigin.get(origin);
+  if (jar) for (const [name, value] of jar) parts.push(\`\${name}=\${value}\`);
+  if (session) parts.push(session);
+  return parts.join('; ');
+}
+
 /** One request with the redirect policy this plugin needs: followed by hand, checked per hop. */
 async function requestWithRedirects(host, origin, path, { method, body, session }, signal) {
   let request = { method, body };
   for (let hop = 0; ; hop++) {
+    const headers = {
+      'User-Agent': USER_AGENT,
+      Accept: 'application/json',
+      source: MOBILE_SOURCE_HEADER,
+      ...(request.body !== undefined ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
+    };
+    const cookie = cookieHeader(origin, session);
+    if (cookie) headers.Cookie = cookie;
     const response = await host.fetch(\`\${origin}\${path}\`, {
       method: request.method,
       redirect: 'manual',
-      headers: {
-        'User-Agent': USER_AGENT,
-        Accept: 'application/json',
-        source: MOBILE_SOURCE_HEADER,
-        ...(request.body !== undefined ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
-        ...(session ? { Cookie: session } : {}),
-      },
+      headers,
       ...(request.body !== undefined ? { body: request.body } : {}),
     });
+    // The wall hands out the cookie that lets the retry through; keep it for this and later calls.
+    rememberCookies(origin, response);
     const location = response.status >= 300 && response.status < 400 ? response.headers?.get('location') : null;
     if (!location || hop >= SAME_ORIGIN_REDIRECTS) return response;
     let next;
@@ -164,6 +202,9 @@ export function isRebuiltZlibraryPlugin(source) {
     source.includes("const MOBILE_SOURCE_HEADER = 'android';") &&
     source.includes('async function requestWithRedirects(host, origin, path, { method, body, session }, signal) {') &&
     source.includes('response = await requestWithRedirects(host, origin, path, { method, body, session }, signal);') &&
+    // The cookie the 307 sets is adopted for the retry; without it DiamWall's handshake never ends.
+    source.includes('function rememberCookies(origin, response) {') &&
+    source.includes('rememberCookies(origin, response);') &&
     // The hand-rolled redirect must not have replaced the plugin's own manual policy with a follow.
     !source.includes("redirect: 'follow'");
 }
