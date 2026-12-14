@@ -110,6 +110,12 @@ Z-Library: «Версия актуальна» означает, что плаг
     можно вставить cookies как есть. Без e-mail плагин идёт этим путём.
   Оба поля сохраняются в базе BookOrbit в зашифрованном виде. Не публикуйте их
   и не присылайте в отчётах: это доступ к вашему аккаунту.
+  Плагин в этой сборке — доработанная копия подписанного выпуска 1.0.3: без
+  правки он не мог пройти проверку ни на одном живом домене. Если проверка всё
+  равно не проходит, дело чаще в домене, а не в аккаунте: сайт показывает
+  проверку браузера вместо API или блокирует адрес вашей сети. Тогда выберите
+  другой домен из подсказки или включите VPN; «разрешить частные адреса» здесь
+  не помогает и не нужно.
 
 Если длинное название не даёт подходящих результатов, BookOrbit дополнительно
 пробует основную фразу без подзаголовка и автора. Язык и вид книги сохраняются.
@@ -484,6 +490,16 @@ export function renderNotices(info, npmPackages) {
     );
     for (const plugin of info.openPlugins.plugins) {
       lines.push(`  ${plugin.label} (${plugin.type}) ${plugin.version}`, `    SHA-256: ${plugin.sha256}`);
+      // MIT asks for the change to be marked, and this one is: the file is not the signed release.
+      if (plugin.rebuilt) {
+        lines.push(
+          `    Modified for this package: ${plugin.rebuilt}`,
+          '    Changes: every /eapi request now carries the source header the site\'s mobile apps send,',
+          '    and a redirect to the same origin is retried once (a redirect to another host is not).',
+          '    The rest of the file is the pinned upstream release, under its own MIT licence and',
+          '    copyright; the pinned bytes and their SHA-256 are unchanged in the source repository.',
+        );
+      }
     }
     for (const { repository, commit, types, files } of info.openPlugins.publishers ?? []) {
       lines.push(`Source (${types.join(', ')}): ${repository}/tree/${commit}`);
