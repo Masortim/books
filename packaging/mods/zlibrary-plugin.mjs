@@ -77,22 +77,60 @@ const MOBILE_SOURCE_HEADER = 'android';
  */
 const SAME_ORIGIN_REDIRECTS = 2;
 
+/** Cookies the site sets on a response for this origin, sent back on the next request to it. */
+const cookiesByOrigin = new Map();
+
+/**
+ * DiamWall's gate answers a 307 back to the same URL together with a cookie, and only a retry that
+ * sends that cookie back gets past the wall. The session pair is never stored here: it is passed in
+ * explicitly on every call, so two accounts on one origin cannot share it.
+ */
+function rememberCookies(origin, response) {
+  const values = typeof response.headers?.getSetCookie === 'function'
+    ? response.headers.getSetCookie()
+    : [response.headers?.get?.('set-cookie')].filter(Boolean);
+  for (const line of values) {
+    for (const part of String(line).split(/,(?=[ ]*[^;,=]+=)/)) {
+      const pair = part.split(';')[0].trim();
+      const eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      if (name === 'remix_userid' || name === 'remix_userkey') continue;
+      const jar = cookiesByOrigin.get(origin) ?? new Map();
+      jar.set(name, pair.slice(eq + 1).trim());
+      cookiesByOrigin.set(origin, jar);
+    }
+  }
+}
+
+function cookieHeader(origin, session) {
+  const parts = [];
+  const jar = cookiesByOrigin.get(origin);
+  if (jar) for (const [name, value] of jar) parts.push(\`\${name}=\${value}\`);
+  if (session) parts.push(session);
+  return parts.join('; ');
+}
+
 /** One request with the redirect policy this plugin needs: followed by hand, checked per hop. */
 async function requestWithRedirects(host, origin, path, { method, body, session }, signal) {
   let request = { method, body };
   for (let hop = 0; ; hop++) {
+    const headers = {
+      'User-Agent': USER_AGENT,
+      Accept: 'application/json',
+      source: MOBILE_SOURCE_HEADER,
+      ...(request.body !== undefined ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
+    };
+    const cookie = cookieHeader(origin, session);
+    if (cookie) headers.Cookie = cookie;
     const response = await host.fetch(\`\${origin}\${path}\`, {
       method: request.method,
       redirect: 'manual',
-      headers: {
-        'User-Agent': USER_AGENT,
-        Accept: 'application/json',
-        source: MOBILE_SOURCE_HEADER,
-        ...(request.body !== undefined ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
-        ...(session ? { Cookie: session } : {}),
-      },
+      headers,
       ...(request.body !== undefined ? { body: request.body } : {}),
     });
+    // The wall hands out the cookie that lets the retry through; keep it for this and later calls.
+    rememberCookies(origin, response);
     const location = response.status >= 300 && response.status < 400 ? response.headers?.get('location') : null;
     if (!location || hop >= SAME_ORIGIN_REDIRECTS) return response;
     let next;
@@ -164,6 +202,9 @@ export function isRebuiltZlibraryPlugin(source) {
     source.includes("const MOBILE_SOURCE_HEADER = 'android';") &&
     source.includes('async function requestWithRedirects(host, origin, path, { method, body, session }, signal) {') &&
     source.includes('response = await requestWithRedirects(host, origin, path, { method, body, session }, signal);') &&
+    // The cookie the 307 sets is adopted for the retry; without it DiamWall's handshake never ends.
+    source.includes('function rememberCookies(origin, response) {') &&
+    source.includes('rememberCookies(origin, response);') &&
     // The hand-rolled redirect must not have replaced the plugin's own manual policy with a follow.
     !source.includes("redirect: 'follow'");
 }
@@ -279,7 +320,6 @@ export function refusalWasPatched(source) {
   return source.includes('A wrong password comes back as "Incorrect email or password"') &&
     source.includes('the login endpoint is declining this account rather than the password, which has happened to accounts that work: use remix_userid:remix_userkey') &&
     source.includes('the site says the e-mail or password is wrong. Check both, then try again.') &&
-    source.includes('the credential field holds a remix_userid:remix_userkey pair, but an e-mail is set') &&
     source.includes('before trying again, because each attempt restarts the wait') &&
     // The bare login refusal is the one that told the operator to suspect a correct password.
     !source.includes("throw host.fail('unauthorized', LOGIN_REFUSED);") &&
@@ -287,29 +327,11 @@ export function refusalWasPatched(source) {
     source.includes('function nonApiAnswer(response, origin, path) {') &&
     source.includes("throw host.fail('unreachable', nonApiAnswer(response, origin, path));") &&
     source.includes('redirected the account request to') &&
-    source.includes('was forbidden (HTTP 403) without a reason');
+    source.includes('was forbidden (HTTP 403) without a reason') &&
+    // A session pair is used as a session even when an e-mail is also saved.
+    source.includes('if (!email || looksLikeSessionPair(config.credential)) {') &&
+    source.includes('function looksLikeSessionPair(raw) {');
 }
-
-/**
- * The form has one credential field for two different things — the account password when an e-mail is
- * set, and `remix_userid:remix_userkey` when it is not — so switching between the two without
- * clearing it sends a cookie pair to the login endpoint as a password. The site can only answer that
- * with its generic refusal, which is indistinguishable from the account being declined. Catching it
- * before the request turns a confusing 400 into the one instruction that fixes it.
- */
-const PASSWORD_FROM = `  const password = config.credential ?? '';
-  if (!password) throw host.fail('unauthorized', 'no password is configured. Enter the Z-Library password in the Session ID field.');`;
-
-const PASSWORD_TO = `  const password = config.credential ?? '';
-  if (!password) throw host.fail('unauthorized', 'no password is configured. Enter the Z-Library password in the Session ID field.');
-  // The same field holds the session pair when the e-mail is empty; with an e-mail set, a pair left
-  // there would be posted as the password and refused with no useful reason.
-  if (/^[0-9]+:[A-Za-z0-9]+$/.test(password.trim())) {
-    throw host.fail(
-      'unauthorized',
-      'the credential field holds a remix_userid:remix_userkey pair, but an e-mail is set, so the pair would be sent as the password. Clear the e-mail to use the session pair, or replace the pair with the account password.',
-    );
-  }`;
 
 /**
  * The plugin answers every non-JSON reply with one sentence: "the configured base URL did not answer
@@ -324,6 +346,25 @@ const PASSWORD_TO = `  const password = config.credential ?? '';
  * These two blocks are read as they are, not replaced: `refusalWasPatched()` proves they landed.
  */
 const DIAGNOSE_HELPERS = `
+/**
+ * True when the credential field holds a session pair rather than a password. Three spellings are
+ * accepted everywhere the pair is documented: \`id:key\`, the two bare words, or the cookie line as
+ * a browser shows it. Recognising all three is the point: the README tells the operator any of them
+ * may be pasted, and the e-mail field is saved separately, so a pair can sit next to an e-mail from
+ * an earlier attempt. Posting \`remix_userid=...\` to the login endpoint as a password is what turned
+ * that into an unexplained HTTP 400 while the same pair worked for profile and search.
+ */
+function looksLikeSessionPair(raw) {
+  const value = (raw ?? '').trim();
+  if (!value) return false;
+  // The cookie line can only be a session; no password reads like this.
+  if (/remix_userid=[^; ]+/.test(value) && /remix_userkey=[^; ]+/.test(value)) return true;
+  // The other two spellings could in theory be a password with a colon or a space, so they need a
+  // key of the length the site actually issues (32 hex characters) rather than any short token.
+  const pair = /^([0-9]+)[: ]([A-Za-z0-9]{8,})$/.exec(value);
+  return pair !== null;
+}
+
 /** The first hop a redirect points at, without following it: for the message, not for the request. */
 function redirectTarget(response, origin, path) {
   try {
@@ -365,14 +406,34 @@ const NON_JSON_TO = `  const payload = response.status >= 300 && response.status
   // blaming the domain for all of them is what sent an operator to change a URL that was never wrong.
   if (!payload) throw host.fail('unreachable', nonApiAnswer(response, origin, path));`;
 
+/**
+ * The e-mail field decides the sign-in path, which is fine until a session pair is pasted into the
+ * credential field while an e-mail is still saved: the pair is then posted to the login endpoint as
+ * the password, the site refuses it, and the message blames the login endpoint. The pair works on
+ * its own for every account call, so it wins over the e-mail instead.
+ */
+const ACCOUNT_CALL_FROM = `async function accountCall(config, host, path, signal, { method = 'GET', body } = {}) {
+  const email = emailOf(config);
+  if (!email) {
+    const session = cookieSession(config, host);
+    return apiCall(host, accountOrigin(config, host), path, { method, body, session, cookieMode: true }, signal);
+  }`;
+
+const ACCOUNT_CALL_TO = `async function accountCall(config, host, path, signal, { method = 'GET', body } = {}) {
+  const email = emailOf(config);
+  if (!email || looksLikeSessionPair(config.credential)) {
+    const session = cookieSession(config, host);
+    return apiCall(host, accountOrigin(config, host), path, { method, body, session, cookieMode: true }, signal);
+  }`;
+
 const SOURCE_REPLACEMENTS = [
   [NO_API_RESPONSE_FROM, NO_API_RESPONSE_TO],
   [REFUSAL_FROM, REFUSAL_TO],
   [LOGIN_CATCH_FROM, LOGIN_CATCH_TO],
-  [PASSWORD_FROM, PASSWORD_TO],
   // The helper definitions go in first, because the block that calls them replaces theirs by name.
   [API_CALL_ANCHOR, `${DIAGNOSE_HELPERS.trim()}\n\n${API_CALL_ANCHOR}`],
   [NON_JSON_FROM, NON_JSON_TO],
+  [ACCOUNT_CALL_FROM, ACCOUNT_CALL_TO],
 ];
 
 /** What the rebuild promises, stated once for the packaging test and the docs. */
