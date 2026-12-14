@@ -176,10 +176,13 @@ test('the rebuild changes only what it has to', async () => {
   // still there, unchanged, because only one call was redirected through the new helper.
   for (const kept of [
     "const NO_API_RESPONSE =",
-    "if (status === 401 || status === 403 || /log ?in|auth|credential|password|session|user ?key|access denied/i.test(message)) {",
     'function accountOrigin(config, host) {',
     "const session = { cookie: `remix_userid=${id}; remix_userkey=${key}` };",
     '.slice(0, MAX_REFUSAL_CHARS)',
+    // `refusal()` is rewritten, but only to classify better: it still matches the site's sentence
+    // rather than printing it, and still falls back to an error carrying only the status.
+    "  if (status === 401 || status === 403 || /log ?in|auth|credential|password|session|user ?key|access denied|not ?verified|verify|confirm|captcha|robot/i.test(message)) {",
+    "  return host.fail('error', `the site refused the request (HTTP ${status}). ${next}`);",
   ]) {
     assert.ok(out.includes(kept), `the rebuild dropped upstream code: ${kept}`);
   }
@@ -266,10 +269,59 @@ test('the refusal message names the next step without repeating the site’s tex
   // With an e-mail set the plugin logs in first, so the refusal comes from the password path.
   const error = await plugin.search(query, config({ credential: 'secret', settings: { ebookFormats: 'epub', email: 'reader@example.com' } }), host).catch((failure) => failure);
 
+  // Upstream's answer to an unrecognised refusal was "the site refused the request (HTTP 400)" and
+  // nothing else, which is what an operator reported seeing; the status alone tells them nothing to
+  // do. The reason is still not echoed, but the next step must be there.
   assert.ok(error.message.includes('HTTP 400'), error.message);
   assert.ok(!error.message.includes(marker), 'the site’s own text was echoed back');
   assert.ok(/remix_userid:remix_userkey/.test(error.message), 'the message does not say what to try instead');
   assert.ok(!host.logs.some((line) => line.includes(marker)));
+});
+
+/**
+ * The three refusals that used to read the same, each now naming the cause the operator can act on.
+ * This is the report that started this change: `Authorization failed` reached the operator as a bare
+ * "the site refused the request (HTTP 400)".
+ */
+test('each refusal from the login endpoint names its own cause', async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(await rebuilt())}`)).default;
+  const answer = (error) => route((url) =>
+    url.endsWith('/eapi/user/login') ? json({ success: 0, error }, 400) : json({ success: 1, user: {} }),
+  );
+
+  const authorizationFailed = await plugin.test(config({ credential: 'secret', settings: { ebookFormats: 'epub', email: 'a@example.com' } }), answer('Authorization failed'));
+  assert.equal(authorizationFailed.success, false);
+  assert.match(authorizationFailed.error, /declining this account rather than the password/);
+  assert.match(authorizationFailed.error, /remix_userid:remix_userkey/);
+  assert.doesNotMatch(authorizationFailed.error, /^the site refused the request \(HTTP 400\)\.?$/);
+
+  // "Too many logins" is a lockout, not a credential problem, and asking again makes the wait longer.
+  const tooMany = await plugin.test(config({ credential: 'secret', settings: { ebookFormats: 'epub', email: 'b@example.com' } }), answer('Too many logins #2. Try again later.'));
+  assert.match(tooMany.error, /wait a few minutes/);
+  assert.doesNotMatch(tooMany.error, /remix_userid:remix_userkey/);
+
+  // A genuinely wrong password must keep saying so, and must not be blamed on the login endpoint.
+  const wrongPassword = await plugin.test(config({ credential: 'secret', settings: { ebookFormats: 'epub', email: 'c@example.com' } }), answer('Incorrect email or password'));
+  assert.match(wrongPassword.error, /e-mail or password is wrong/);
+  assert.doesNotMatch(wrongPassword.error, /declining this account/);
+});
+
+test('a session pair left in the credential field is caught before it is sent as a password', async () => {
+  const plugin = (await import(`data:text/javascript,${encodeURIComponent(await rebuilt())}`)).default;
+  let requests = 0;
+  const host = route(() => { requests++; return json({ success: 1, user: { id: 1, remix_userkey: 'k' } }); });
+
+  // The field holds the account password when an e-mail is set and the session pair when it is not,
+  // so switching between the two without clearing it posts the pair as the password — which the site
+  // can only answer with the generic refusal.
+  const refused = await plugin.test(config({ credential: '123456:abcdefABC123', settings: { ebookFormats: 'epub', email: 'a@example.com' } }), host);
+  assert.equal(refused.success, false);
+  assert.match(refused.error, /credential field holds a remix_userid:remix_userkey pair/);
+  assert.equal(requests, 0, 'the pair was sent to the site anyway');
+
+  // A password that merely contains a colon is still a password and must go through.
+  const fine = await plugin.test(config({ credential: 'pass:word', settings: { ebookFormats: 'epub', email: 'b@example.com' } }), host);
+  assert.equal(fine.success, true, fine.error);
 });
 
 test('the notices file marks the plugin as modified, as the MIT licence requires', () => {
@@ -307,9 +359,10 @@ test('the notices file marks the plugin as modified, as the MIT licence requires
 });
 
 test('the fix summary is what the code does', () => {
-  assert.equal(ZLIBRARY_FIX_SUMMARY.length, 3);
+  assert.equal(ZLIBRARY_FIX_SUMMARY.length, 4);
   assert.match(ZLIBRARY_FIX_SUMMARY[0], /source: android/);
   assert.match(ZLIBRARY_FIX_SUMMARY[2], /never followed/);
+  assert.match(ZLIBRARY_FIX_SUMMARY[3], /refusal names its cause/);
   assert.equal(PLUGIN_PATH, 'indexers/zlibrary/index.mjs');
   assert.equal(PLUGIN_VERSION, '1.0.4-portable.1');
   // BookOrbit's update check compares the signed manifest's 1.0.3 with this: it has to sort above
