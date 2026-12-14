@@ -10,7 +10,7 @@ const HEALTH = `${SETTINGS}/ConnectionHealth.vue`;
 const messages = {
   en: {
     testPassed: 'Test passed',
-    zlibrarySetup: 'To search, select Set up and enter a trusted HTTPS API address and your account’s session ID.',
+    zlibrarySetup: 'To search, select Set up: the API address is already filled in, and the session ID field takes either your password (with the e-mail in the plugin settings) or remix_userid:remix_userkey.',
     annaChallenge: 'Anna’s Archive returned a DDoS-Guard check instead of results. Direct searches are temporarily paused.',
     annaFlareSolverr: 'Without FlareSolverr this check cannot be passed: if you run one, set its URL in this source’s settings.',
     annaFallback: 'When Anna’s Archive is unavailable, this plugin searches Library Genesis.',
@@ -23,7 +23,7 @@ const messages = {
   },
   ru: {
     testPassed: 'Тест пройден',
-    zlibrarySetup: 'Для поиска нажмите «Настроить» и укажите доверенный HTTPS-адрес API и ID сессии своего аккаунта.',
+    zlibrarySetup: 'Для поиска нажмите «Настроить»: адрес API уже подставлен, а в поле ID сессии можно указать пароль (и e-mail в настройках плагина) или remix_userid:remix_userkey.',
     annaChallenge: 'Вместо результатов Anna’s Archive показал проверку DDoS-Guard. Прямой поиск временно приостановлен.',
     annaFlareSolverr: 'Без FlareSolverr эту проверку не пройти: если он у вас запущен, укажите его адрес в настройках источника.',
     annaFallback: 'Если Anna’s Archive недоступен, плагин ищет в Library Genesis.',
@@ -299,7 +299,8 @@ export const portableSourceStatusMod = {
     })
     const wrapper = await mountPanel({ adapters: [descriptor(), zlibrary] })
 
-    expect(wrapper.text()).toContain('To search, select Set up and enter a trusted HTTPS API address and your account’s session ID.')
+    // The address is prefilled by the portable-zlibrary mod, so the hint names the account instead.
+    expect(wrapper.text()).toContain('To search, select Set up: the API address is already filled in')
   })
 
   it('asks the server which adapters this install actually has', async () => {`,
