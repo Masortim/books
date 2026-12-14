@@ -155,7 +155,10 @@ async function main() {
       // writable app data without overwriting plugins a user already installed or updated. The
       // Z-Library one is rebuilt from the verified bytes first, so a plugin fix ships as a reviewed
       // change rather than at install time (see packaging/mods/zlibrary-plugin.mjs).
-      installOpenPlugins(ctx.paths.app, rebuildOpenPlugins(pluginSource));
+      //
+      // The result has to land in `state.app.openPlugins`: assemble refuses to build a bundle without
+      // it, and it is also what the release manifest and the notices are generated from.
+      state.app.openPlugins = installOpenPlugins(ctx.paths.app, rebuildOpenPlugins(pluginSource));
       const stats = directoryStats(ctx.paths.app);
       state.app.files = stats.files;
       state.app.bytes = stats.bytes;
