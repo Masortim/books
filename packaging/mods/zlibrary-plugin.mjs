@@ -142,13 +142,18 @@ export function rebuildZlibraryPlugin(source, expectedSha256) {
     .replace(FETCH_BLOCK, FETCH_CALL)
     // The helpers read the constants, so they are inserted after them and before apiCall.
     .replace(API_CALL_ANCHOR, `${HELPERS.trim()}\n\n${API_CALL_ANCHOR}`);
-  for (const [from, to] of MESSAGES_REPLACEMENTS) {
-    requireOnce(next, from, 'message it rewrites');
+  for (const [from, to] of SOURCE_REPLACEMENTS) {
+    requireOnce(next, from, 'source block it rewrites');
     next = next.replace(from, to);
   }
 
   if (!isRebuiltZlibraryPlugin(next)) {
     throw new Error(`[mod:portable-zlibrary] ${PLUGIN_PATH} was not rebuilt as expected`);
+  }
+  // The refusal text is the whole point of this rebuild: a patch that missed would leave the message
+  // the operator is reading right now, so a build that did not apply them fails here instead.
+  if (!refusalWasPatched(next)) {
+    throw new Error(`[mod:portable-zlibrary] ${PLUGIN_PATH} kept the old refusal messages after patching`);
   }
   return next;
 }
@@ -169,21 +174,143 @@ export function isRebuiltZlibraryPlugin(source) {
  * with a refusal — and a refusal is the one case the operator can act on, because the account or
  * the header is what the site rejected, not the address.
  */
-const MESSAGES_REPLACEMENTS = [
-  [
-    "const NO_API_RESPONSE = 'the configured base URL did not answer the account request. Set a trusted HTTPS base URL that serves the Z-Library API.';",
-    `const NO_API_RESPONSE =
-  'the configured base URL did not answer the account request. The domain may be blocked, or it may be serving its browser check instead of the API: try another published domain from the address hint, and if the site answers that one instead, a VPN is what changes the answer.';`,
-  ],
-  [
-    "  return host.fail('error', `the site refused the request (HTTP ${status})`);",
-    `  // The site's own sentence is not repeated: it is remote text, and the plugin keeps it out of the
-  // logs and the form for the same reason it sanitises everywhere else. The next step is static.
+const NO_API_RESPONSE_FROM =
+  "const NO_API_RESPONSE = 'the configured base URL did not answer the account request. Set a trusted HTTPS base URL that serves the Z-Library API.';";
+
+const NO_API_RESPONSE_TO = `const NO_API_RESPONSE =
+  'the configured base URL did not answer the account request. The domain may be blocked, or it may be serving its browser check instead of the API: try another published domain from the address hint, and if the site answers that one instead, a VPN is what changes the answer.';`;
+
+/**
+ * The plugin reports a refusal in one bucket: it prints the site's sentence back into the message it
+ * returns, and everything that is not a limiter, a 401/403 or one of five words — login, auth,
+ * credential, password, session, userkey, access denied — becomes the same "the site refused the
+ * request (HTTP 400)". Z-Library's current answer to `/eapi/user/login` is HTTP 400
+ * `{"success":0,"error":"Authorization failed"}`, which lands in that bucket, so the operator is told
+ * the request was refused and never told why — and the sentence that did explain it is passed around
+ * in a variable and then dropped.
+ *
+ * Upstream's own reading of that exact refusal (docs/eapi.md, measured against z-lib.gd, z-lib.gl,
+ * z-library.ec, article.sk and zlib.bz) is that it is not the account: a wrong password comes back as
+ * "Incorrect email or password", while "Authorization failed" is the login endpoint declining to
+ * issue a session at all, for an account whose `remix_userid:remix_userkey` pair drives profile,
+ * search and downloads normally. So the message has to name that pair as the way in, and it has to
+ * stop pretending the password was wrong.
+ *
+ * These replace whole functions, one anchor each, so a partial file cannot quietly keep the old
+ * behaviour; `refusalWasPatched()` below re-reads the result and fails the build if it did.
+ */
+const REFUSAL_FROM = `/** The API says why in \`error\`, with a 200 or a 400 status that carries no meaning of its own. */
+function refusal(host, status, payload, cookieMode) {
+  const message = typeof payload.error === 'string' && payload.error.trim() ? payload.error.trim().slice(0, MAX_REFUSAL_CHARS) : \`the site answered \${status}\`;
+  if (status === 401 || status === 403 || /log ?in|auth|credential|password|session|user ?key|access denied/i.test(message)) {
+    const hint = cookieMode ? ' Check remix_userid and remix_userkey.' : '';
+    return host.fail('unauthorized', \`the site rejected the session.\${hint}\`);
+  }
+  if (/limit|too many|quota/i.test(message)) return host.fail('throttled', 'the site reported a request or download limit');
+  return host.fail('error', \`the site refused the request (HTTP \${status})\`);
+}`;
+
+const REFUSAL_TO = `/** The API says why in \`error\`, with a 200 or a 400 status that carries no meaning of its own. */
+function refusal(host, status, payload, cookieMode) {
+  const message = typeof payload.error === 'string' && payload.error.trim() ? payload.error.trim().slice(0, MAX_REFUSAL_CHARS) : \`the site answered \${status}\`;
+  // The site's sentence is matched, never printed: the plugin keeps remote text out of the log and
+  // the form. What replaces it is the next step for each cause it can be told apart by, and the two
+  // narrow causes are tested first — the broad rule below matches "password" and would otherwise
+  // swallow both. "Too many logins" in particular contains "log in", so order matters here.
+  //
+  // A wrong password is its own sentence, and the one refusal the operator can fix by typing:
+  // reporting it as the login endpoint declining the account would send them copying cookies for a
+  // typo.
+  if (/incorrect (email|e-mail|password)|wrong password|invalid (email|password)/i.test(message)) {
+    return host.fail('unauthorized', 'the site says the e-mail or password is wrong. Check both, then try again.');
+  }
+  // Z-Library answers a run of logins with "Too many logins #2. Try again later." and the wording is
+  // the only signal: it is a 400, the same status it uses for a refusal that means nothing.
+  if (/too many (logins|requests|attempts)|limit|quota|try again|later|slow down|busy|temporar/i.test(message)) {
+    return host.fail('throttled', 'the site reported a request, login or download limit: wait a few minutes before trying again, because each attempt restarts the wait');
+  }
+  if (status === 401 || status === 403 || /log ?in|auth|credential|password|session|user ?key|access denied|not ?verified|verify|confirm|captcha|robot/i.test(message)) {
+    const hint = cookieMode
+      ? 'Check that remix_userid and remix_userkey are still valid in a browser.'
+      : 'A wrong password comes back as "Incorrect email or password", so if you did not see that, the login endpoint is declining this account and the e-mail and password may well be right: use remix_userid:remix_userkey from a logged-in browser instead.';
+    return host.fail('unauthorized', \`the site rejected the session. \${hint}\`);
+  }
+  // Everything else is the site answering in a way this plugin does not have a sentence for. The
+  // status is worth keeping; the site's own text is not. The next step is still named: an operator
+  // reported this message on its own, and a status they cannot act on is not a diagnosis. A refusal
+  // that no rule recognised is the domain answering rather than the API, which is the one thing left
+  // to try — the same advice the unreachable case gives, for the same reason.
   const next = cookieMode
-    ? 'Check that remix_userid and remix_userkey are still valid in a browser.'
-    : 'If the e-mail and password are right, the site may be refusing the password login specifically: use remix_userid:remix_userkey from a logged-in browser instead.';
-  return host.fail('error', \`the site refused the request (HTTP \${status}). \${next}\`);`,
-  ],
+    ? 'Check that remix_userid and remix_userkey are still valid in a browser, and try another published domain from the address hint.'
+    : 'Try another published domain from the address hint; if the login is refused there too, use remix_userid:remix_userkey from a logged-in browser instead.';
+  return host.fail('error', \`the site refused the request (HTTP \${status}). \${next}\`);
+}`;
+
+/** The gate the login endpoint's refusal goes through, so its cause is not flattened into "check the password". */
+const LOGIN_CATCH_FROM = `  } catch (error) {
+    if (error?.failure !== 'unauthorized') throw error;
+    state.refusedUntil = Date.now() + LOGIN_COOLDOWN_MS;
+    throw host.fail('unauthorized', LOGIN_REFUSED);
+  }`;
+
+const LOGIN_CATCH_TO = `  } catch (error) {
+    // A refusal from the login endpoint is about the login, whatever status the site chose: HTTP 400
+    // with a sentence none of the rules recognise is still the endpoint declining to issue a session,
+    // and reporting that as an anonymous "the request was refused" hides the one address that works.
+    // "Too many logins" is a lockout, not a credential problem: it has to keep its own message, and
+    // asking twice only makes the wait longer. The wrong-password sentence passes through too.
+    if (error?.failure !== 'unauthorized' && error?.failure !== 'error') throw error;
+    if (/is wrong\. Check both/.test(error?.message ?? '')) throw error;
+    state.refusedUntil = Date.now() + LOGIN_COOLDOWN_MS;
+    // Declining to issue a session is not the password being wrong: a wrong password is its own
+    // sentence, "Incorrect email or password". Keeping both apart is the whole diagnosis, and both
+    // name the session pair, which works whichever one it turns out to be.
+    throw host.fail(
+      'unauthorized',
+      \`the site refused the login. If the e-mail and password are right and the site still refuses it, the login endpoint is declining this account rather than the password, which has happened to accounts that work: use remix_userid:remix_userkey from a logged-in browser instead.\`,
+    );
+  }`;
+
+/**
+ * True when the three patches above are in place. Checked instead of assumed: `requireOnce` runs
+ * before the patching, so a silent miss would ship the very messages these replace.
+ */
+export function refusalWasPatched(source) {
+  return source.includes('A wrong password comes back as "Incorrect email or password"') &&
+    source.includes('the login endpoint is declining this account rather than the password, which has happened to accounts that work: use remix_userid:remix_userkey') &&
+    source.includes('the site says the e-mail or password is wrong. Check both, then try again.') &&
+    source.includes('the credential field holds a remix_userid:remix_userkey pair, but an e-mail is set') &&
+    source.includes('before trying again, because each attempt restarts the wait') &&
+    // The bare login refusal is the one that told the operator to suspect a correct password.
+    !source.includes("throw host.fail('unauthorized', LOGIN_REFUSED);");
+}
+
+/**
+ * The form has one credential field for two different things — the account password when an e-mail is
+ * set, and `remix_userid:remix_userkey` when it is not — so switching between the two without
+ * clearing it sends a cookie pair to the login endpoint as a password. The site can only answer that
+ * with its generic refusal, which is indistinguishable from the account being declined. Catching it
+ * before the request turns a confusing 400 into the one instruction that fixes it.
+ */
+const PASSWORD_FROM = `  const password = config.credential ?? '';
+  if (!password) throw host.fail('unauthorized', 'no password is configured. Enter the Z-Library password in the Session ID field.');`;
+
+const PASSWORD_TO = `  const password = config.credential ?? '';
+  if (!password) throw host.fail('unauthorized', 'no password is configured. Enter the Z-Library password in the Session ID field.');
+  // The same field holds the session pair when the e-mail is empty; with an e-mail set, a pair left
+  // there would be posted as the password and refused with no useful reason.
+  if (/^[0-9]+:[A-Za-z0-9]+$/.test(password.trim())) {
+    throw host.fail(
+      'unauthorized',
+      'the credential field holds a remix_userid:remix_userkey pair, but an e-mail is set, so the pair would be sent as the password. Clear the e-mail to use the session pair, or replace the pair with the account password.',
+    );
+  }`;
+
+const SOURCE_REPLACEMENTS = [
+  [NO_API_RESPONSE_FROM, NO_API_RESPONSE_TO],
+  [REFUSAL_FROM, REFUSAL_TO],
+  [LOGIN_CATCH_FROM, LOGIN_CATCH_TO],
+  [PASSWORD_FROM, PASSWORD_TO],
 ];
 
 /** What the rebuild promises, stated once for the packaging test and the docs. */
@@ -191,4 +318,5 @@ export const ZLIBRARY_FIX_SUMMARY = [
   'every /eapi request carries the source: android header that search requires',
   'a same-origin 307/308 is retried once, keeping the POST body and the session cookie',
   'a redirect to another origin is still returned to the plugin, never followed',
+  'a refusal names its cause: a wrong password, a login endpoint declining the account, a login lockout, or the domain, each with the next step',
 ];
