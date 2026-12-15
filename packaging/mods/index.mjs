@@ -16,6 +16,7 @@ import { portableGoodreadsProxyMod } from './portable-goodreads-proxy.mjs';
 import { portableProwlarrMod } from './portable-prowlarr.mjs';
 import { portableReleaseSearchMod } from './portable-release-search.mjs';
 import { portableSourceStatusMod } from './portable-source-status.mjs';
+import { portableSeriesBooksMod } from './portable-series-books.mjs';
 import { portableUpdateSourceMod } from './portable-update-source.mjs';
 import { portableZlibraryMod } from './portable-zlibrary.mjs';
 import { windowsDrivesMod } from './windows-drives.mjs';
@@ -24,7 +25,7 @@ import { windowsPluginPathMod } from './windows-plugin-path.mjs';
 const MODS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export const PORTABLE_MODS = [
-  windowsDrivesMod, portableUpdateSourceMod, windowsPluginPathMod, portableProwlarrMod, portableBookSourcesMod, portableGoodreadsFallbackMod, portableGoodreadsProxyMod, portableReleaseSearchMod, portableSourceStatusMod,
+  windowsDrivesMod, portableUpdateSourceMod, windowsPluginPathMod, portableProwlarrMod, portableBookSourcesMod, portableGoodreadsFallbackMod, portableGoodreadsProxyMod, portableReleaseSearchMod, portableSourceStatusMod, portableSeriesBooksMod,
   // Last: it wraps the descriptor list the other sources read from `IndexerRegistry.describe()`.
   portableZlibraryMod,
 ];
