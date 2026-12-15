@@ -693,6 +693,20 @@ async function main() {
   });
   if (!token) throw new Error('setup failed; the remaining checks cannot run');
 
+  if (IS_WIN) await check('Yandex Books is preinstalled, registered and loopback-only', async () => {
+    const provider = first.lock.yandexBooks;
+    expect(provider?.port === 18080 && Number.isInteger(provider.pid), 'launcher did not retain the bundled Yandex Books process');
+    const infoResponse = await fetch('http://127.0.0.1:18080/provider/info');
+    const info = await infoResponse.json();
+    expect(infoResponse.status === 200 && info.key === 'yandexbooks' && info.version === '0.1.0', 'bundled provider info endpoint is not ready');
+    const registered = await api('GET', '/metadata-http-providers');
+    expect(registered.status === 200 && Array.isArray(registered.json), `provider registry HTTP ${registered.status}`);
+    const row = registered.json.find((candidate) => candidate.key === 'yandexbooks');
+    expect(row?.enabled === true && row.allowPrivateAddress === true, 'Yandex Books was not registered and enabled on first run');
+    expect(row.baseUrl === 'http://127.0.0.1:18080', `unexpected bundled provider address: ${row.baseUrl}`);
+    return `${row.info.name} ${row.info.version}, enabled at ${row.baseUrl}`;
+  });
+
   if (IS_WIN) await check('bundled Prowlarr runs on private .NET and syncs reachable book sources', () => checkProwlarr(first.lock, buildInfo));
 
   await check('prebundled open indexers load and expose their signed update channels', async () => {

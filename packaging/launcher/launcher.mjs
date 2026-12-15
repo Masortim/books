@@ -1,5 +1,5 @@
 // Portable launcher for the Windows BookOrbit build (unofficial packaging).
-// Starts the bundled PostgreSQL and Prowlarr, applies migrations, runs the server and
+// Starts the bundled PostgreSQL, Yandex Books and Prowlarr, applies migrations, runs the server and
 // shuts everything down again. Node built-ins only - no dependencies.
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 import { bookIndexerMode } from './book-indexers.mjs';
 import { prowlarrMode, startProwlarr, stopProwlarr } from './prowlarr.mjs';
+import { startYandexBooks, stopYandexBooks } from './yandexbooks.mjs';
 
 const IS_WIN = process.platform === 'win32';
 const EXE = IS_WIN ? '.exe' : '';
@@ -52,6 +53,7 @@ const FILE = {
   launcherLog: path.join(DIR.logs, 'launcher.log'),
   serverLog: path.join(DIR.logs, 'server.log'),
   prowlarrLog: path.join(DIR.logs, 'prowlarr.log'),
+  yandexBooksLog: path.join(DIR.logs, 'yandexbooks-provider.log'),
   pgStartLog: path.join(DIR.logs, 'postgres-startup.log'),
   buildInfo: path.join(ROOT, 'build-info.json'),
   preload: path.join(DIR.runtime, 'launcher', 'server-preload.cjs'),
@@ -94,6 +96,9 @@ const MESSAGES = {
     stepInitDb: 'Первый запуск: создаю базу данных (это может занять минуту)…',
     stepMigrate: 'Проверка структуры базы данных…',
     stepProwlarr: 'Запуск встроенного Prowlarr…',
+    yandexBooksReady: '  Yandex Books (только на этом компьютере): http://127.0.0.1:18080',
+    yandexBooksFailed: (reason) => `Yandex Books не запущен: ${reason}. Подробности в data\\logs\\yandexbooks-provider.log. BookOrbit продолжит работу.`,
+
     prowlarrUrl: (p) => `  Prowlarr (только на этом компьютере): http://127.0.0.1:${p}`,
     prowlarrFailed: (reason) => `Prowlarr не подключён: ${reason}. Подробности в data\\logs. BookOrbit продолжит работу.`,
     stepServer: 'Запуск сервера BookOrbit…',
@@ -245,6 +250,9 @@ const MESSAGES = {
     stepInitDb: 'First run: creating the database (this can take a minute)...',
     stepMigrate: 'Checking the database schema...',
     stepProwlarr: 'Starting bundled Prowlarr...',
+    yandexBooksReady: '  Yandex Books (this computer only): http://127.0.0.1:18080',
+    yandexBooksFailed: (reason) => `Yandex Books did not start: ${reason}. See data\\logs\\yandexbooks-provider.log. BookOrbit will continue.`,
+
     prowlarrUrl: (p) => `  Prowlarr (this computer only): http://127.0.0.1:${p}`,
     prowlarrFailed: (reason) => `Prowlarr not connected: ${reason}. See data\\logs. BookOrbit will continue.`,
     stepServer: 'Starting the BookOrbit server...',
@@ -1598,6 +1606,30 @@ function psqlArgs(port, database) {
   return ['-h', '127.0.0.1', '-p', String(port), '-U', DB_USER, '-d', database, '-v', 'ON_ERROR_STOP=1', '-X', '-q', '-t', '-A'];
 }
 
+const YANDEX_BOOKS_INFO = {
+  key: 'yandexbooks', name: 'Yandex Books', version: '0.1.0', specVersion: '1',
+  avatarUrl: null, authenticationRequired: false, mediaTypes: ['book', 'audiobook', 'comic'],
+  lookup: true,
+  supportedFields: ['title', 'description', 'cover', 'audioCover', 'authors', 'narrators', 'publisher', 'publishedYear', 'language', 'pageCount', 'duration', 'seriesName', 'seriesIndex', 'genres'],
+  searchParams: ['limit'], idMaxLength: 32, bookUrlTemplate: null,
+  rateLimit: { maxConcurrency: 1, minIntervalMs: 500 }, coverShape: null, color: '#ff5d5d',
+};
+
+async function seedYandexBooksProvider(config, pgPort, providerPort) {
+  const baseUrl = `http://127.0.0.1:${providerPort}`;
+  const info = JSON.stringify(YANDEX_BOOKS_INFO);
+  const sql = `INSERT INTO metadata_http_providers (key, base_url, enabled, allow_private_address, timeout_ms, info, info_fetched_at, status, consecutive_failures) VALUES ('yandexbooks', '${baseUrl}', true, true, 15000, $portable$${info}$portable$::jsonb, now(), 'ok', 0) ON CONFLICT (key) DO UPDATE SET info = EXCLUDED.info, info_fetched_at = now(), status = 'ok', consecutive_failures = 0, last_error = NULL, enabled = CASE WHEN metadata_http_providers.last_error = 'portable Yandex Books provider failed to start' THEN true ELSE metadata_http_providers.enabled END WHERE metadata_http_providers.base_url = '${baseUrl}'`;
+  const result = await runPg(config, 'psql', [...psqlArgs(pgPort, DB_NAME), '-c', sql]);
+  if (result.code !== 0) throw new Error(`could not register the bundled provider: ${result.output.trim()}`);
+  logLine(`bundled Yandex Books provider registered at ${baseUrl}`);
+}
+
+async function disableFailedYandexBooksProvider(config, pgPort) {
+  const sql = `UPDATE metadata_http_providers SET enabled = false, status = 'unreachable', last_error = 'portable Yandex Books provider failed to start', consecutive_failures = GREATEST(consecutive_failures, 3) WHERE key = 'yandexbooks' AND base_url = 'http://127.0.0.1:18080'`;
+  const result = await runPg(config, 'psql', [...psqlArgs(pgPort, DB_NAME), '-c', sql], { allowFail: true });
+  if (result.code !== 0) logLine(`could not disable unavailable bundled Yandex Books row: ${result.output.trim()}`);
+}
+
 async function ensureDatabase(config, port) {
   const query = await runPg(config, 'psql', [...psqlArgs(port, 'postgres'), '-c', `SELECT 1 FROM pg_database WHERE datname = '${DB_NAME}'`]);
   if (query.code !== 0) throw new LauncherError(t('pgStartFailed'), { detail: query.output, logFile: FILE.launcherLog });
@@ -1675,6 +1707,7 @@ async function cleanUpAfterDeadLauncher(config, lock) {
   };
   if (!unchanged() || lockOwnerAlive(readLock())) return;
   if (lock?.serverPid && isPidAlive(lock.serverPid) && processImageName(lock.serverPid)?.startsWith('node')) killQuietly(lock.serverPid);
+  await stopYandexBooks(ROOT, lock?.yandexBooks, null, logLine);
   await stopProwlarr(ROOT, lock?.prowlarr, null, logLine);
   await stopPostgres(config);
   if (config.managedBrowseRoot) removeDriveLinks(config.browseRoot);
@@ -1882,7 +1915,7 @@ async function startMain(options) {
 
   const state = {
     stopping: false, stopRequested: false, server: null, serverExited: false, serverLog: null,
-    pgStarted: false, prowlarr: null, prowlarrChild: null, exitCode: 0,
+    pgStarted: false, prowlarr: null, prowlarrChild: null, yandexBooks: null, yandexBooksChild: null, exitCode: 0,
     serverExitCode: null, serverClosed: null, serverStarted: false,
   };
   let resolveStop;
@@ -1923,6 +1956,7 @@ async function startMain(options) {
       }
     }
     state.serverLog?.close();
+    await stopYandexBooks(ROOT, state.yandexBooks, state.yandexBooksChild, logLine);
     await stopProwlarr(ROOT, state.prowlarr, state.prowlarrChild, logLine);
     if (state.pgStarted) await stopPostgres(config);
     if (config.managedBrowseRoot) removeDriveLinks(config.browseRoot);
@@ -1965,6 +1999,25 @@ async function startMain(options) {
     env.PORTABLE_BOOK_INDEXERS = bookIndexerMode(config.values.get('PORTABLE_BOOK_INDEXERS'));
 
     try {
+      state.yandexBooks = await startYandexBooks({
+        root: ROOT, logFile: FILE.yandexBooksLog, log: logLine,
+        onSpawn: (instance, child) => {
+          state.yandexBooks = instance;
+          state.yandexBooksChild = child;
+          writeLock({ ...readLock(), yandexBooks: instance });
+        },
+        cancelled: () => state.stopRequested,
+      });
+      await seedYandexBooksProvider(config, pgPort, state.yandexBooks.port);
+      say(t('yandexBooksReady'));
+    } catch (error) {
+      await stopYandexBooks(ROOT, state.yandexBooks, state.yandexBooksChild, logLine);
+      state.yandexBooks = state.yandexBooksChild = null;
+      await disableFailedYandexBooksProvider(config, pgPort);
+      if (!state.stopRequested) sayErr(t('yandexBooksFailed', error.message));
+    }
+
+    try {
       await configureProwlarr(config, env, state);
     } catch (error) {
       await stopProwlarr(ROOT, state.prowlarr, state.prowlarrChild, logLine);
@@ -2003,7 +2056,7 @@ async function startMain(options) {
     });
     // 'exit' can fire before the last output has been read from the pipes; 'close' comes after.
     state.serverClosed = new Promise((resolve) => server.once('close', resolve));
-    writeLock({ pid: process.pid, state: 'starting', startedAt: new Date().toISOString(), root: ROOT, pgPort, serverPid: server.pid, prowlarr: state.prowlarr });
+    writeLock({ pid: process.pid, state: 'starting', startedAt: new Date().toISOString(), root: ROOT, pgPort, serverPid: server.pid, prowlarr: state.prowlarr, yandexBooks: state.yandexBooks });
 
     const baseUrl = localBaseUrl(config);
     const deadline = Date.now() + startTimeoutMs();
@@ -2040,6 +2093,7 @@ async function startMain(options) {
       pgPort,
       serverPid: server.pid,
       prowlarr: state.prowlarr,
+      yandexBooks: state.yandexBooks,
       port: config.port,
       url: config.appUrl,
       localUrl: baseUrl,
@@ -2083,6 +2137,7 @@ async function startMain(options) {
     try {
       state.stopping = true;
       if (state.server && !state.serverExited) state.server.kill();
+      await stopYandexBooks(ROOT, state.yandexBooks, state.yandexBooksChild, logLine);
       await stopProwlarr(ROOT, state.prowlarr, state.prowlarrChild, logLine);
       if (state.pgStarted || clusterExists()) await stopPostgres(config);
     } finally {

@@ -1,5 +1,5 @@
-# Optional Yandex Books metadata source for the portable BookOrbit build.
-# Run: docker compose -f packaging/yandex-books.compose.yml up -d
+# Development fallback only. The portable package builds and runs a Windows provider binary.
+# For local Docker-based development, run: docker compose -f packaging/yandex-books.compose.yml up -d
 services:
   yandexbooks:
     image: ghcr.io/bookorbit/yandexbooks-provider:0.1.0

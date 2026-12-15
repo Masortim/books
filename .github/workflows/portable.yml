@@ -50,6 +50,13 @@ jobs:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Install pinned Rust toolchain for the bundled Yandex Books provider
+        if: github.event_name != 'pull_request'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # pinned action revision
+        with:
+          toolchain: 1.90.0
+          targets: x86_64-pc-windows-msvc
+
       # Verify PRs against their checked-in pins. On release builds also cover an
       # upstream release between the last scheduled sync and this build.
       - name: Refresh stable Prowlarr and matching .NET runtime pins
@@ -75,7 +82,7 @@ jobs:
             .work/runtime
             .work/state.json
           # The same inputs build.mjs fingerprints: a change in any of them rebuilds app and runtime.
-          key: portable-v1-${{ hashFiles('packaging/sources.json', 'packaging/mods/**', 'packaging/patches/**', 'packaging/build.mjs', 'packaging/lib/app.mjs', 'packaging/lib/bundle.mjs', 'packaging/lib/docs.mjs', 'packaging/lib/runtime.mjs', 'packaging/lib/prowlarr.mjs', 'packaging/lib/plugins.mjs', 'packaging/lib/util.mjs', 'packaging/lib/pe.mjs', 'packaging/yandex-books.compose.yml') }}-${{ inputs.upstream_ref }}
+          key: portable-v1-${{ hashFiles('packaging/sources.json', 'packaging/mods/**', 'packaging/patches/**', 'packaging/build.mjs', 'packaging/lib/app.mjs', 'packaging/lib/bundle.mjs', 'packaging/lib/docs.mjs', 'packaging/lib/runtime.mjs', 'packaging/lib/prowlarr.mjs', 'packaging/lib/yandexbooks.mjs', 'packaging/launcher/launcher.mjs', 'packaging/launcher/yandexbooks.mjs', 'packaging/lib/plugins.mjs', 'packaging/lib/util.mjs', 'packaging/lib/pe.mjs', 'packaging/yandex-books.compose.yml') }}-${{ inputs.upstream_ref }}
           restore-keys: |
             portable-v1-
 
