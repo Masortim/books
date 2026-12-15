@@ -1,5 +1,6 @@
 // The dashboard's "Up Next in Series" query still read the retired one-membership metadata
 // columns. Use the canonical membership table so finishing a volume can unlock the next one.
+// Series with missing volume numbers can still be ordered deterministically by library insertion order.
 import { editSource, readSource, replaceOnce } from './helpers.mjs';
 
 const MOD_ID = 'portable-up-next-series';
@@ -20,11 +21,11 @@ function patch(source) {
     { modId: MOD_ID, file: FILE, step: 'select membership volume' });
   out = replaceOnce(out,
     '        inner join ${bookMetadata} on ${bookMetadata.bookId} = ${books.id}\n        left join ${bookFiles} on ${bookFiles.id} = ${books.primaryFileId}',
-    '        inner join ${bookMetadata} on ${bookMetadata.bookId} = ${books.id}\n        left join ${bookSeriesMemberships} on ${bookSeriesMemberships.bookId} = ${books.id}\n        left join ${bookFiles} on ${bookFiles.id} = ${books.primaryFileId}',
+    '        left join ${bookMetadata} on ${bookMetadata.bookId} = ${books.id}\n        left join ${bookSeriesMemberships} on ${bookSeriesMemberships.bookId} = ${books.id}\n        left join ${bookFiles} on ${bookFiles.id} = ${books.primaryFileId}',
     { modId: MOD_ID, file: FILE, step: 'join membership table', marker: 'left join ${bookSeriesMemberships}' });
   out = replaceOnce(out,
     '\t          and ${bookMetadata.seriesId} is not null\n          and ${bookMetadata.seriesIndex} is not null',
-    '\t          and coalesce(${bookSeriesMemberships.seriesId}, ${bookMetadata.seriesId}) is not null\n          and coalesce(${bookSeriesMemberships.seriesIndex}, ${bookMetadata.seriesIndex}) is not null',
+    '\t          and coalesce(${bookSeriesMemberships.seriesId}, ${bookMetadata.seriesId}) is not null',
     { modId: MOD_ID, file: FILE, step: 'require series and order' });
   return out;
 }
