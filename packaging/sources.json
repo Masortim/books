@@ -5,6 +5,11 @@
     "tag": "v3.12.0",
     "commit": "48148657b81194c82f5368d5b78a68339d5014cb"
   },
+  "yandexBooksProvider": {
+    "repo": "https://github.com/bookorbit/bookorbit-metadata-providers.git",
+    "commit": "cbd0036fb50a16845956f456d27b87d615cbfe5b",
+    "version": "0.1.0"
+  },
   "openPlugins": {
     "repo": "https://github.com/orbit-plugins/bookorbit-open-plugins.git",
     "commit": "f7e1992404251e7c34f86755940932edc6c744bf",

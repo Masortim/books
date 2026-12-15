@@ -13,6 +13,7 @@ copy /y "%~dp0runtime\launcher\launcher.mjs" "%UPD_DIR%\launcher.mjs" >nul
 copy /y "%~dp0runtime\launcher\prowlarr.mjs" "%UPD_DIR%\prowlarr.mjs" >nul
 copy /y "%~dp0runtime\launcher\book-indexers.mjs" "%UPD_DIR%\book-indexers.mjs" >nul
 copy /y "%~dp0runtime\launcher\domain-health.mjs" "%UPD_DIR%\domain-health.mjs" >nul
+copy /y "%~dp0runtime\launcher\yandexbooks.mjs" "%UPD_DIR%\yandexbooks.mjs" >nul
 set "NODE_USE_SYSTEM_CA=1"
 rem Keep this on one line: the updater can replace this batch file while it runs.
 "%UPD_DIR%\node.exe" "%UPD_DIR%\launcher.mjs" --root "%~dp0." --auto-update & rd /s /q "%UPD_DIR%" 2>nul & start "BookOrbit" "%~dp0runtime\node\node.exe" "%~dp0runtime\launcher\launcher.mjs" --pause-on-error & exit /b 0
@@ -40,6 +41,7 @@ copy /y "%~dp0runtime\launcher\launcher.mjs" "%UPD_DIR%\launcher.mjs" >nul
 copy /y "%~dp0runtime\launcher\prowlarr.mjs" "%UPD_DIR%\prowlarr.mjs" >nul
 copy /y "%~dp0runtime\launcher\book-indexers.mjs" "%UPD_DIR%\book-indexers.mjs" >nul
 copy /y "%~dp0runtime\launcher\domain-health.mjs" "%UPD_DIR%\domain-health.mjs" >nul
+copy /y "%~dp0runtime\launcher\yandexbooks.mjs" "%UPD_DIR%\yandexbooks.mjs" >nul
 set "NODE_USE_SYSTEM_CA=1"
 pushd "%TEMP%" && "%UPD_DIR%\node.exe" "%UPD_DIR%\launcher.mjs" --root "%APP_DIR%" %* & set "RC=!ERRORLEVEL!" & popd & rd /s /q "%UPD_DIR%" >nul 2>&1 & exit /b !RC!
 

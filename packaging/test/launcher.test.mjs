@@ -192,7 +192,7 @@ test('start: a server that dies is reported with its own log lines and an explai
   fs.mkdirSync(bin, { recursive: true });
   fs.mkdirSync(path.join(root, 'runtime', 'launcher'), { recursive: true });
   fs.mkdirSync(path.join(root, 'app', 'dist', 'scripts'), { recursive: true });
-  for (const name of ['launcher.mjs', 'prowlarr.mjs', 'book-indexers.mjs', 'domain-health.mjs', 'server-preload.cjs']) {
+  for (const name of ['launcher.mjs', 'prowlarr.mjs', 'book-indexers.mjs', 'domain-health.mjs', 'yandexbooks.mjs', 'server-preload.cjs']) {
     fs.copyFileSync(new URL(`../launcher/${name}`, import.meta.url), path.join(root, 'runtime', 'launcher', name));
   }
   const script = (file, body) => {

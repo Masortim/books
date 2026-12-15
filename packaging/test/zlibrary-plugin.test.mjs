@@ -540,7 +540,7 @@ test('a bundle built from the rebuilt plugin passes verifyBundle end to end', as
     for (const relative of [
       'app/dist/main.js', 'app/dist/scripts/migrate.js', 'app/public/index.html', 'app/migrations/.keep', 'app/locales/.keep',
       'runtime/launcher/launcher.mjs', 'runtime/launcher/prowlarr.mjs', 'runtime/launcher/book-indexers.mjs',
-      'runtime/launcher/domain-health.mjs', 'runtime/launcher/server-preload.cjs',
+      'runtime/launcher/domain-health.mjs', 'runtime/launcher/yandexbooks.mjs', 'runtime/launcher/server-preload.cjs',
       'Start-BookOrbit.cmd', 'Stop-BookOrbit.cmd', 'Update-BookOrbit.cmd', 'yandex-books.compose.yml',
       'README.txt', 'LICENSE', 'NOTICE', 'ADDITIONAL_TERMS.md',
     ]) put(relative, relative);
