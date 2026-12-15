@@ -3,7 +3,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { copyDir, log, mkdirp, sh } from './util.mjs';
+import { log, mkdirp, sh } from './util.mjs';
+import { parseCargoMetadata } from './cargo-metadata.mjs';
 
 const COMMIT = /^[a-f0-9]{40}$/;
 const TARGET = 'x86_64-pc-windows-msvc';
@@ -42,7 +43,7 @@ export async function addYandexBooks(ctx, runtimeDir, licensesDir) {
   const metadataRun = await sh('cargo', ['metadata', '--format-version', '1', '--locked', '--manifest-path', manifest], {
     cwd: crate, logName: 'yandexbooks', timeoutMs: 5 * 60 * 1000, quiet: true,
   });
-  const metadata = JSON.parse(metadataRun.output);
+  const metadata = parseCargoMetadata(metadataRun.output);
   const dependencyLicenses = mkdirp(path.join(licensesDir, 'yandexbooks-rust-crates'));
   const packages = {};
   for (const pkg of metadata.packages ?? []) {

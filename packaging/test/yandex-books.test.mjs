@@ -5,9 +5,17 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { renderReadme } from '../lib/docs.mjs';
+import { parseCargoMetadata } from '../lib/cargo-metadata.mjs';
 import { patchYandexBooksListener } from '../lib/yandexbooks.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+
+test('Cargo metadata parser accepts stderr before its JSON document', () => {
+  const expected = { packages: [{ name: 'crate', version: '1.0.0' }] };
+  assert.deepEqual(parseCargoMetadata(`warning: unused config key\n${JSON.stringify(expected)}\n`), expected);
+  assert.throws(() => parseCargoMetadata('cargo metadata failed'), /did not emit JSON/);
+  assert.throws(() => parseCargoMetadata('warning: broken\n{invalid json}'), /Could not parse cargo metadata JSON/);
+});
 
 test('Yandex Books Compose fallback stays loopback-only and uses the published provider image', () => {
   const compose = fs.readFileSync(path.join(root, 'packaging/yandex-books.compose.yml'), 'utf8');
