@@ -2,8 +2,8 @@
   "//": "Pinned inputs of the portable build. Every download is verified against the checksum recorded here.",
   "upstream": {
     "repo": "https://github.com/bookorbit/bookorbit.git",
-    "tag": "v3.12.0",
-    "commit": "48148657b81194c82f5368d5b78a68339d5014cb"
+    "tag": "v3.13.0",
+    "commit": "c79c0a58346e229905ce894886e9cfe1333302fc"
   },
   "yandexBooksProvider": {
     "repo": "https://github.com/bookorbit/bookorbit-metadata-providers.git",
@@ -75,9 +75,9 @@
     "licenseUrl": "https://raw.githubusercontent.com/nodejs/node/v26.13.1/LICENSE"
   },
   "pnpm": {
-    "version": "12.23.0",
-    "url": "https://registry.npmjs.org/pnpm/-/pnpm-12.23.0.tgz",
-    "integrity": "sha512-AtqU/68TP0YHQyKv5VL5DUC19xriWa77zNrMUIWx1hfpjWXgEx9XSLm2dEWXjuUFXX1ZpHPx7vDVBIVP781ZdQ=="
+    "version": "12.29.0",
+    "url": "https://registry.npmjs.org/pnpm/-/pnpm-12.29.0.tgz",
+    "integrity": "sha512-3q6a4pKKUXx0tiL0aCmoYSZcAk2KJvCQDVUaiU8CaVG4w6i/oJzM2hUtNUra4p/eozZn9nrWsZwHlFClI5oocQ=="
   },
   "postgresql": {
     "version": "18.6-2",
