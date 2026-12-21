@@ -104,9 +104,9 @@
     "msys2Package": "mingw-w64-ucrt-x86_64-djvulibre"
   },
   "prowlarr": {
-    "version": "3.1.0.5799",
-    "url": "https://github.com/Prowlarr/Prowlarr/releases/download/v3.1.0.5799/Prowlarr.master.3.1.0.5799.windows-core-x64.zip",
-    "sha256": "576ae07fbd8858e3b7504dc0dc083f192dbe1b8f4fb69a1d98ff90d9db712904"
+    "version": "3.2.1.5871",
+    "url": "https://github.com/Prowlarr/Prowlarr/releases/download/v3.2.1.5871/Prowlarr.master.3.2.1.5871.windows-core-x64.zip",
+    "sha256": "4c95884a8786309ebf8205b3519810e29bc3a8d394f2e0f748f5e87d932c71d9"
   },
   "dotnet": {
     "version": "10.0.16",
